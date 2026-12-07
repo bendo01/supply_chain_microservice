@@ -45,7 +45,6 @@ async function getOverview({ retailId, from, to } = {}) {
     params.slice() // reuse same filters; params array was consumed in order but same values
   );
 
-  const [lowStocksParams] = [retailId ? [retailId] : []];
   let lowSql = `
     SELECT rs.retail_id, r.name AS retail_name, rs.commodity_id, c.name AS commodity_name,
            rs.quantity, rs.min_stock, (rs.quantity - rs.reserved) AS available
