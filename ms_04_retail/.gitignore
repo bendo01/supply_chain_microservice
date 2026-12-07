@@ -2,3 +2,6 @@ node_modules/
 *.sqlite
 *.sqlite-*
 .env
+*.sqlite
+*.sqlite-*
+.env

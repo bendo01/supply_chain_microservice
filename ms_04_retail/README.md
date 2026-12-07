@@ -1,5 +1,15 @@
 # ms-04-retail (Retail Service)
 
+## Cara paling mudah di laptop ini
+
+1. Aktifkan **Laragon** atau **XAMPP**.
+2. Pada Laragon, klik **Start All**. Pada XAMPP, klik **Start** pada MySQL.
+3. Double-click [jalankan.bat](jalankan.bat).
+4. Jika browser belum terbuka, buka `http://localhost:8083`.
+5. Untuk menghentikan aplikasi, tekan `Ctrl+C` pada jendela hitam, lalu tutup jendela.
+
+File `jalankan.bat` otomatis memasang dependency, membuat database, dan menjalankan aplikasi.
+
 Service **Retail** untuk tugas microservices rantai pasok. Bagian ini mencakup tanggung jawab:
 - **Kasir (POS)**: transaksi penjualan multi-item, metode bayar tunai/QRIS (simulasi), riwayat & pembatalan.
 - **Stok retail**: lihat stok per retail, stok tersedia vs reserved, minimum stok, set/atur stok.
@@ -7,35 +17,77 @@ Service **Retail** untuk tugas microservices rantai pasok. Bagian ini mencakup t
 - **Permintaan restock**: buat permintaan restock ke gudang, alur status (REQUESTED → APPROVED → SHIPPED → RECEIVED/CANCELLED), konfirmasi penerimaan menambah stok.
 - **Dashboard**: ringkasan omzet/transaksi/laba-rugi (HPP/COGS), penjualan harian, analisis barang terjual, perbandingan antar retail, peringatan stok menipis.
 
-> Microservice API tanpa antarmuka sendiri; layarnya ada di Gateway (`ms_01_gateway`).
+> Service dapat dijalankan mandiri untuk demo atau diakses melalui Gateway. Dalam setup monorepo, Gateway meneruskan identitas pengguna melalui header internal dan service ini berjalan pada port 8083.
 
 ## Stack
-- Bun, Express
-- SQLite (`src/database/retail.sqlite`)
+- TypeScript, Bun, Express (backend)
+- MySQL/MariaDB (`mysql2/promise`)
+- Frontend statis sederhana (HTML/CSS/JavaScript) di folder `public/`
 
 ## Struktur
-- `src/database/schema.sqlite.sql`, `src/database/seed.sqlite.sql` — skema dan data contoh (2 retail, 4 komoditas, stok awal)
-- `src/config/db.js` — adaptor SQLite
-- `src/services/` — logika bisnis (retail, stock, sales/POS, restock, dashboard)
-- `src/routes/index.js` — definisi REST API `/api/*`
-- `src/server.js` — bootstrap Express
-- `src/scripts/setup-db.js` — membuat skema dan data contoh
+- `migrations/0001_init.sql` — skema database + data contoh (2 retail, 4 komoditas, stok awal)
+- `src/config/db.ts` — koneksi pool MySQL (env)
+- `src/services/` — logika bisnis TypeScript (retail, stock, sales/POS, restock, dashboard)
+- `src/routes/index.ts` — definisi REST API `/api/*`
+- `src/server.ts` — bootstrap Express
+- `public/` — UI: `login.html`, `index.html` (dashboard), `kasir.html` (POS), `stok.html`, `restock.html`, `produk.html`
+
+## Prasyarat
+- Bun 1.4+
+- MySQL/MariaDB berjalan lokal
 
 ## Setup & Menjalankan
+1. Install dependency:
+   ```bash
+   bun install
+   ```
+2. Buat database dan tabel + seed data:
+   ```bash
+   mysql -u root -p < migrations/0001_init.sql
+   ```
+   (File ini membuat database `db_retail`, tabel, dan data contoh. Perintah ini menghapus lalu membuat ulang tabel; gunakan hanya pada database demo yang baru atau setelah membuat backup.)
+3. (Opsional) set environment variable jika koneksi DB berbeda:
+   - `DB_HOST` (default `localhost`)
+   - `DB_PORT` (default `3306`)
+   - `DB_USER` (default `root`)
+   - `DB_PASSWORD` (default kosong)
+   - `DB_NAME` (default `db_retail`)
+   - `PORT` (default `8083`)
+   - `BIND_HOST` (default `127.0.0.1`; pertahankan loopback agar header identitas hanya dipercaya dari Gateway lokal)
+4. Jalankan service:
+   ```bash
+   bun run start
+   ```
+5. Buka browser: `http://localhost:8083`
+
+Untuk mode pengembangan dengan restart otomatis:
 ```bash
-cp .env.example .env     # PORT, BIND_HOST, DB_PATH (relatif terhadap src/)
-bun install
-bun run setup-db         # tambah --fresh untuk mengulang dari awal
-bun run start            # http://127.0.0.1:8083/api/health
+bun run dev
 ```
-Di Windows, `jalankan.bat` menjalankan langkah yang sama.
+
+Periksa tipe TypeScript dengan:
+```bash
+bun run typecheck
+```
+
+Di Windows, [jalankan.bat](jalankan.bat) dapat digunakan setelah Bun dan Laragon/XAMPP terpasang.
+
+Gateway memanggil endpoint dengan prefix `/api/retail/*`; prefix `/api/*` tetap tersedia untuk UI demo lokal. Akses melalui Gateway menggunakan `X-User-Id`, `X-Role`, dan `X-Retail-Id` yang diteruskan Gateway. Jangan mengekspos port service secara langsung ke jaringan publik.
+
+## Akun Demo (UI)
+Login lokal untuk simulasi peran; API memeriksa bearer token demo dan hak akses per peran:
+- `kasir` / `123` — role CASHIER (retail-01)
+- `manajer` / `123` — role RETAIL_MANAGER (retail-01)
+- `owner` / `123` — role OWNER (semua retail)
+
+Sesi demo disimpan di memori server, jadi pengguna perlu login ulang setelah server dimulai ulang. Hak akses menu dan API dibatasi berdasarkan peran dan cabang: kasir dapat mengakses POS dan melihat stok cabangnya; manajer dapat mengelola stok serta permintaan restock cabangnya; owner dapat melihat semua cabang dan mengelola produk. Ini tetap autentikasi demo, bukan pengganti identity provider untuk deployment produksi.
 
 ## API Utama
 Base URL: `/api`
 
 - **Health/Auth**
   - `GET /health`
-  - `POST /auth/login` (login demo; Gateway tidak memakainya)
+  - `POST /auth/login`
 - **Retail**
   - `GET /retails`, `GET /retails/:id`, `POST /retails`, `PUT /retails/:id`, `DELETE /retails/:id` (soft deactivate)
 - **Commodity & Stok**
