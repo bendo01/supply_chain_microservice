@@ -1,5 +1,7 @@
 import { randomUUID } from 'crypto';
-import pool from '../config/db';
+import { asc, eq, ne, sql } from 'drizzle-orm';
+import db from '../config/db';
+import { commodities } from '../database/schema';
 import { httpError } from './stockService';
 
 interface CommodityInput {
@@ -43,26 +45,38 @@ function parsePrice(value: unknown, label: string) {
 }
 
 async function listCommodities() {
-  const [rows] = await pool.query<RowDataPacket[]>(
-    'SELECT id, sku, name, unit, selling_price, cost_price, is_active FROM commodities ORDER BY name'
-  );
-  return rows;
+  return db.select({
+    id: commodities.id,
+    sku: commodities.sku,
+    name: commodities.name,
+    unit: commodities.unit,
+    selling_price: commodities.sellingPrice,
+    cost_price: commodities.costPrice,
+    is_active: commodities.isActive
+  }).from(commodities).orderBy(asc(commodities.name)).all();
 }
 
 async function getCommodity(id: string) {
-  const [rows] = await pool.query<RowDataPacket[]>(
-    'SELECT id, sku, name, unit, selling_price, cost_price, is_active FROM commodities WHERE id = ?',
-    [id]
-  );
-  return rows[0] || null;
+  return db.select({
+    id: commodities.id,
+    sku: commodities.sku,
+    name: commodities.name,
+    unit: commodities.unit,
+    selling_price: commodities.sellingPrice,
+    cost_price: commodities.costPrice,
+    is_active: commodities.isActive
+  }).from(commodities).where(eq(commodities.id, id)).get() || null;
 }
 
 async function ensureSkuAvailable(sku: string, id?: string) {
-  const [rows] = await pool.query<RowDataPacket[]>(
-    'SELECT id FROM commodities WHERE sku = ? AND id <> ?',
-    [sku, id || '']
-  );
-  if (rows.length) throw httpError(409, 'SKU sudah digunakan produk lain');
+  const conditions = id
+    ? [eq(commodities.sku, sku), ne(commodities.id, id)]
+    : [eq(commodities.sku, sku)];
+  const existing = db.select({ id: commodities.id })
+    .from(commodities)
+    .where(sql.join(conditions, sql` AND `))
+    .get();
+  if (existing) throw httpError(409, 'SKU sudah digunakan produk lain');
 }
 
 function rethrowDuplicateSku(err: unknown): never {
@@ -79,11 +93,15 @@ async function createCommodity(payload: CommodityInput) {
   const id = randomUUID();
 
   try {
-    await pool.query(
-      `INSERT INTO commodities (id, sku, name, unit, selling_price, cost_price, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, TRUE)`,
-      [id, commodity.sku, commodity.name, commodity.unit, commodity.sellingPrice, commodity.costPrice]
-    );
+    db.insert(commodities).values({
+      id,
+      sku: commodity.sku,
+      name: commodity.name,
+      unit: commodity.unit,
+      sellingPrice: commodity.sellingPrice,
+      costPrice: commodity.costPrice,
+      isActive: 1
+    }).run();
   } catch (err) {
     rethrowDuplicateSku(err);
   }
@@ -98,12 +116,14 @@ async function updateCommodity(id: string, payload: CommodityInput) {
   await ensureSkuAvailable(commodity.sku, id);
 
   try {
-    await pool.query(
-      `UPDATE commodities
-       SET sku = ?, name = ?, unit = ?, selling_price = ?, cost_price = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [commodity.sku, commodity.name, commodity.unit, commodity.sellingPrice, commodity.costPrice, id]
-    );
+    db.update(commodities).set({
+      sku: commodity.sku,
+      name: commodity.name,
+      unit: commodity.unit,
+      sellingPrice: commodity.sellingPrice,
+      costPrice: commodity.costPrice,
+      updatedAt: sql`CURRENT_TIMESTAMP`
+    }).where(eq(commodities.id, id)).run();
   } catch (err) {
     rethrowDuplicateSku(err);
   }

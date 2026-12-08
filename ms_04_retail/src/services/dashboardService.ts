@@ -1,4 +1,6 @@
-import pool from '../config/db';
+import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import db from '../config/db';
+import { commodities, retailStocks, retails, saleItems, sales } from '../database/schema';
 
 interface DashboardFilters {
   retailId?: string;
@@ -6,73 +8,72 @@ interface DashboardFilters {
   to?: string;
 }
 
-function dateFilters(alias: string, { from, to, retailId }: DashboardFilters, params: any[]) {
-  const where = [`${alias}.status = 'COMPLETED'`];
-  if (retailId) { where.push(`${alias}.retail_id = ?`); params.push(retailId); }
-  if (from) { where.push(`${alias}.created_at >= ?`); params.push(from); }
-  if (to) { where.push(`${alias}.created_at <= ?`); params.push(to); }
-  return where.join(' AND ');
+function saleConditions({ from, to, retailId }: DashboardFilters) {
+  const conditions = [eq(sales.status, 'COMPLETED')];
+  if (retailId) conditions.push(eq(sales.retailId, retailId));
+  if (from) conditions.push(gte(sales.createdAt, from));
+  if (to) conditions.push(lte(sales.createdAt, to));
+  return and(...conditions);
 }
 
 async function getOverview({ retailId, from, to }: DashboardFilters = {}) {
-  const params: any[] = [];
-  const where = dateFilters('s', { retailId, from, to }, params);
+  const where = saleConditions({ retailId, from, to });
+  const totals = db.select({
+    transaction_count: sql<number>`COUNT(*)`,
+    revenue: sql<number>`COALESCE(SUM(${sales.total}), 0)`,
+    avg_transaction: sql<number>`COALESCE(AVG(${sales.total}), 0)`
+  }).from(sales).where(where).get();
 
-  const [totals] = await pool.query<RowDataPacket[]>(
-    `SELECT
-       COUNT(*) AS transaction_count,
-       COALESCE(SUM(s.total), 0) AS revenue,
-       COALESCE(AVG(s.total), 0) AS avg_transaction
-     FROM sales s WHERE ${where}`,
-    params
-  );
+  const profit = db.select({
+    cogs: sql<number>`COALESCE(SUM(${saleItems.unitCost} * ${saleItems.quantity}), 0)`,
+    profit: sql<number>`COALESCE(SUM((${saleItems.unitPrice} - ${saleItems.unitCost}) * ${saleItems.quantity}), 0)`,
+    items_sold: sql<number>`COALESCE(SUM(${saleItems.quantity}), 0)`
+  }).from(sales)
+    .innerJoin(saleItems, eq(saleItems.saleId, sales.id))
+    .where(saleConditions({ retailId, from, to }))
+    .get();
 
-  const params2: any[] = [];
-  const where2 = dateFilters('s', { retailId, from, to }, params2);
-  const [profitRows] = await pool.query<RowDataPacket[]>(
-    `SELECT
-       COALESCE(SUM(si.unit_cost * si.quantity), 0) AS cogs,
-       COALESCE(SUM((si.unit_price - si.unit_cost) * si.quantity), 0) AS profit,
-       COALESCE(SUM(si.quantity), 0) AS items_sold
-     FROM sales s
-     JOIN sale_items si ON si.sale_id = s.id
-     WHERE ${where2}`,
-    params2
-  );
+  const daily = db.select({
+    day: sql<string>`DATE(${sales.createdAt})`,
+    transactions: sql<number>`COUNT(*)`,
+    revenue: sql<number>`COALESCE(SUM(${sales.total}), 0)`
+  }).from(sales)
+    .where(where)
+    .groupBy(sql`DATE(${sales.createdAt})`)
+    .orderBy(desc(sql`DATE(${sales.createdAt})`))
+    .limit(30)
+    .all();
 
-  const [daily] = await pool.query<RowDataPacket[]>(
-    `SELECT DATE(s.created_at) AS day,
-            COUNT(*) AS transactions,
-            COALESCE(SUM(s.total), 0) AS revenue
-     FROM sales s WHERE ${where}
-     GROUP BY DATE(s.created_at)
-     ORDER BY day DESC
-     LIMIT 30`,
-    params.slice() // reuse same filters; params array was consumed in order but same values
-  );
-
-  let lowSql = `
-    SELECT rs.retail_id, r.name AS retail_name, rs.commodity_id, c.name AS commodity_name,
-           rs.quantity, rs.min_stock, (rs.quantity - rs.reserved) AS available
-    FROM retail_stocks rs
-    JOIN retails r ON r.id = rs.retail_id
-    JOIN commodities c ON c.id = rs.commodity_id
-    WHERE rs.quantity <= rs.min_stock
-  `;
-  const lowArgs = [];
-  if (retailId) { lowSql += ' AND rs.retail_id = ?'; lowArgs.push(retailId); }
-  lowSql += ' ORDER BY (rs.quantity - rs.min_stock) ASC, c.name LIMIT 20';
-  const [lowStocks] = await pool.query<RowDataPacket[]>(lowSql, lowArgs);
+  const lowConditions = [sql`${retailStocks.quantity} <= ${retailStocks.minStock}`];
+  if (retailId) lowConditions.push(eq(retailStocks.retailId, retailId));
+  const lowStocks = db.select({
+    retail_id: retailStocks.retailId,
+    retail_name: retails.name,
+    commodity_id: retailStocks.commodityId,
+    commodity_name: commodities.name,
+    quantity: retailStocks.quantity,
+    min_stock: retailStocks.minStock,
+    available: sql<number>`${retailStocks.quantity} - ${retailStocks.reserved}`
+  }).from(retailStocks)
+    .innerJoin(retails, eq(retailStocks.retailId, retails.id))
+    .innerJoin(commodities, eq(retailStocks.commodityId, commodities.id))
+    .where(and(...lowConditions))
+    .orderBy(
+      sql`(${retailStocks.quantity} - ${retailStocks.minStock})`,
+      commodities.name
+    )
+    .limit(20)
+    .all();
 
   return {
     filters: { retail_id: retailId || null, from: from || null, to: to || null },
     summary: {
-      transaction_count: Number(totals[0].transaction_count || 0),
-      revenue: Number(totals[0].revenue || 0),
-      average_transaction: Number(totals[0].avg_transaction || 0),
-      cogs: Number(profitRows[0].cogs || 0),
-      profit: Number(profitRows[0].profit || 0),
-      items_sold: Number(profitRows[0].items_sold || 0)
+      transaction_count: Number(totals?.transaction_count || 0),
+      revenue: Number(totals?.revenue || 0),
+      average_transaction: Number(totals?.avg_transaction || 0),
+      cogs: Number(profit?.cogs || 0),
+      profit: Number(profit?.profit || 0),
+      items_sold: Number(profit?.items_sold || 0)
     },
     daily,
     low_stocks: lowStocks
@@ -80,51 +81,49 @@ async function getOverview({ retailId, from, to }: DashboardFilters = {}) {
 }
 
 async function getProfitByRetail({ from, to }: Pick<DashboardFilters, 'from' | 'to'> = {}) {
-  const params: any[] = [];
-  const conditions = ["s.status = 'COMPLETED'"];
-  if (from) { conditions.push('s.created_at >= ?'); params.push(from); }
-  if (to) { conditions.push('s.created_at <= ?'); params.push(to); }
-  const where = conditions.join(' AND ');
-  const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT s.retail_id, r.code, r.name AS retail_name,
-            COUNT(DISTINCT s.id) AS transaction_count,
-            COALESCE(SUM(si.line_total), 0) AS revenue,
-            COALESCE(SUM(si.unit_cost * si.quantity), 0) AS cogs,
-            COALESCE(SUM((si.unit_price - si.unit_cost) * si.quantity), 0) AS profit
-     FROM sales s
-     JOIN retails r ON r.id = s.retail_id
-     JOIN sale_items si ON si.sale_id = s.id
-     WHERE ${where}
-     GROUP BY s.retail_id, r.code, r.name
-     ORDER BY profit DESC`,
-    params
-  );
-  return rows;
+  const conditions = [eq(sales.status, 'COMPLETED')];
+  if (from) conditions.push(gte(sales.createdAt, from));
+  if (to) conditions.push(lte(sales.createdAt, to));
+
+  return db.select({
+    retail_id: sales.retailId,
+    code: retails.code,
+    retail_name: retails.name,
+    transaction_count: sql<number>`COUNT(DISTINCT ${sales.id})`,
+    revenue: sql<number>`COALESCE(SUM(${saleItems.lineTotal}), 0)`,
+    cogs: sql<number>`COALESCE(SUM(${saleItems.unitCost} * ${saleItems.quantity}), 0)`,
+    profit: sql<number>`COALESCE(SUM((${saleItems.unitPrice} - ${saleItems.unitCost}) * ${saleItems.quantity}), 0)`
+  }).from(sales)
+    .innerJoin(retails, eq(sales.retailId, retails.id))
+    .innerJoin(saleItems, eq(saleItems.saleId, sales.id))
+    .where(and(...conditions))
+    .groupBy(sales.retailId, retails.code, retails.name)
+    .orderBy(desc(sql`COALESCE(SUM((${saleItems.unitPrice} - ${saleItems.unitCost}) * ${saleItems.quantity}), 0)`))
+    .all();
 }
 
 async function getItemAnalysis({ retailId, from, to, limit = 20 }: DashboardFilters & { limit?: number | string } = {}) {
-  const params: any[] = [];
-  const conditions = ["s.status = 'COMPLETED'"];
-  if (retailId) { conditions.push('s.retail_id = ?'); params.push(retailId); }
-  if (from) { conditions.push('s.created_at >= ?'); params.push(from); }
-  if (to) { conditions.push('s.created_at <= ?'); params.push(to); }
-  const where = conditions.join(' AND ');
-  const lim = Math.min(Number(limit) || 20, 100);
-  const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT si.commodity_id, si.sku, si.name,
-            SUM(si.quantity) AS qty_sold,
-            SUM(si.line_total) AS revenue,
-            SUM(si.unit_cost * si.quantity) AS cogs,
-            SUM((si.unit_price - si.unit_cost) * si.quantity) AS profit
-     FROM sales s
-     JOIN sale_items si ON si.sale_id = s.id
-     WHERE ${where}
-     GROUP BY si.commodity_id, si.sku, si.name
-     ORDER BY qty_sold DESC
-     LIMIT ?`,
-    [...params, lim]
-  );
-  return rows;
+  const conditions = [eq(sales.status, 'COMPLETED')];
+  if (retailId) conditions.push(eq(sales.retailId, retailId));
+  if (from) conditions.push(gte(sales.createdAt, from));
+  if (to) conditions.push(lte(sales.createdAt, to));
+  const safeLimit = Math.min(Number(limit) || 20, 100);
+
+  return db.select({
+    commodity_id: saleItems.commodityId,
+    sku: saleItems.sku,
+    name: saleItems.name,
+    qty_sold: sql<number>`SUM(${saleItems.quantity})`,
+    revenue: sql<number>`SUM(${saleItems.lineTotal})`,
+    cogs: sql<number>`SUM(${saleItems.unitCost} * ${saleItems.quantity})`,
+    profit: sql<number>`SUM((${saleItems.unitPrice} - ${saleItems.unitCost}) * ${saleItems.quantity})`
+  }).from(sales)
+    .innerJoin(saleItems, eq(saleItems.saleId, sales.id))
+    .where(and(...conditions))
+    .groupBy(saleItems.commodityId, saleItems.sku, saleItems.name)
+    .orderBy(desc(sql`SUM(${saleItems.quantity})`))
+    .limit(safeLimit)
+    .all();
 }
 
 export { getOverview, getProfitByRetail, getItemAnalysis };
