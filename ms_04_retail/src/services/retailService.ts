@@ -1,6 +1,18 @@
 import { randomUUID } from 'crypto';
-import pool from '../config/db';
+import { asc, eq, sql } from 'drizzle-orm';
+import db from '../config/db';
+import { retails } from '../database/schema';
 import { httpError } from './stockService';
+
+const retailFields = {
+  id: retails.id,
+  code: retails.code,
+  name: retails.name,
+  address: retails.address,
+  is_active: retails.isActive,
+  created_at: retails.createdAt,
+  updated_at: retails.updatedAt
+};
 
 interface RetailInput {
   code?: string;
@@ -10,22 +22,23 @@ interface RetailInput {
 }
 
 async function listRetails() {
-  const [rows] = await pool.query<RowDataPacket[]>('SELECT * FROM retails ORDER BY name');
-  return rows;
+  return db.select(retailFields).from(retails).orderBy(asc(retails.name)).all();
 }
 
 async function getRetail(id: string) {
-  const [rows] = await pool.query<RowDataPacket[]>('SELECT * FROM retails WHERE id = ?', [id]);
-  return rows[0] || null;
+  return db.select(retailFields).from(retails).where(eq(retails.id, id)).get() || null;
 }
 
 async function createRetail({ code, name, address, isActive = true }: RetailInput) {
   if (!code || !name) throw httpError(400, 'code dan name wajib diisi');
   const id = randomUUID();
-  await pool.query(
-    'INSERT INTO retails (id, code, name, address, is_active) VALUES (?, ?, ?, ?, ?)',
-    [id, String(code).trim(), String(name).trim(), address || null, !!isActive]
-  );
+  db.insert(retails).values({
+    id,
+    code: String(code).trim(),
+    name: String(name).trim(),
+    address: address || null,
+    isActive: isActive ? 1 : 0
+  }).run();
   return getRetail(id);
 }
 
@@ -35,19 +48,25 @@ async function updateRetail(id: string, payload: RetailInput) {
   const code = payload.code != null ? String(payload.code).trim() : existing.code;
   const name = payload.name != null ? String(payload.name).trim() : existing.name;
   const address = payload.address !== undefined ? payload.address : existing.address;
-  const isActive = payload.isActive !== undefined ? !!payload.isActive : !!existing.is_active;
+  const isActive = payload.isActive !== undefined ? (payload.isActive ? 1 : 0) : existing.is_active;
   if (!code || !name) throw httpError(400, 'code dan name wajib diisi');
-  await pool.query(
-    'UPDATE retails SET code = ?, name = ?, address = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-    [code, name, address, isActive, id]
-  );
+  db.update(retails).set({
+    code,
+    name,
+    address,
+    isActive,
+    updatedAt: sql`CURRENT_TIMESTAMP`
+  }).where(eq(retails.id, id)).run();
   return getRetail(id);
 }
 
 async function deleteRetail(id: string) {
   const existing = await getRetail(id);
   if (!existing) return false;
-  await pool.query('UPDATE retails SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [id]);
+  db.update(retails)
+    .set({ isActive: 0, updatedAt: sql`CURRENT_TIMESTAMP` })
+    .where(eq(retails.id, id))
+    .run();
   return true;
 }
 

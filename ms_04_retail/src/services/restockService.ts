@@ -1,5 +1,13 @@
 import { randomUUID } from 'crypto';
-import pool from '../config/db';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import db from '../config/db';
+import {
+  commodities,
+  retailStocks,
+  retails,
+  restockRequestItems,
+  restockRequests
+} from '../database/schema';
 import { httpError } from './stockService';
 
 interface RestockItemInput {
@@ -18,19 +26,16 @@ interface RestockPayload {
   items?: RestockItemInput[];
 }
 
-interface RestockRecord extends RowDataPacket {
-  retail_id: string;
-  status: string;
-}
-
 function normalizeItems(items: RestockItemInput[] | undefined) {
   if (!Array.isArray(items) || !items.length) throw httpError(400, 'items restock wajib diisi');
-  const map = new Map();
-  for (const it of items) {
-    const cid = it.commodity_id || it.commodityId;
-    const qty = Number(it.quantity ?? it.qty);
-    if (!cid || !Number.isInteger(qty) || qty <= 0) throw httpError(400, 'Item restock tidak valid');
-    map.set(cid, (map.get(cid) || 0) + qty);
+  const map = new Map<string, number>();
+  for (const item of items) {
+    const commodityId = item.commodity_id || item.commodityId;
+    const quantity = Number(item.quantity ?? item.qty);
+    if (!commodityId || !Number.isInteger(quantity) || quantity <= 0) {
+      throw httpError(400, 'Item restock tidak valid');
+    }
+    map.set(commodityId, (map.get(commodityId) || 0) + quantity);
   }
   return [...map.entries()].map(([commodity_id, quantity]) => ({ commodity_id, quantity }));
 }
@@ -42,70 +47,104 @@ async function createRestockRequest(payload: RestockPayload) {
   if (!retailId) throw httpError(400, 'retail_id wajib diisi');
   const items = normalizeItems(payload.items);
 
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [retails] = await conn.query<RowDataPacket[]>('SELECT id FROM retails WHERE id = ? AND is_active = TRUE', [retailId]);
-    if (!retails.length) throw httpError(404, 'Retail tidak ditemukan atau tidak aktif');
+  const requestId = db.transaction((tx) => {
+    const retail = tx.select({ id: retails.id })
+      .from(retails)
+      .where(and(eq(retails.id, retailId), eq(retails.isActive, 1)))
+      .get();
+    if (!retail) throw httpError(404, 'Retail tidak ditemukan atau tidak aktif');
 
-    const ids = items.map(i => i.commodity_id);
-    const placeholders = ids.map(() => '?').join(',');
-    const [comms] = await conn.query<RowDataPacket[]>(`SELECT id, name FROM commodities WHERE id IN (${placeholders})`, ids);
-    if (comms.length !== ids.length) throw httpError(404, 'Ada barang yang tidak ditemukan');
+    const commodityIds = items.map((item) => item.commodity_id);
+    const foundCommodities = tx.select({ id: commodities.id })
+      .from(commodities)
+      .where(inArray(commodities.id, commodityIds))
+      .all();
+    if (foundCommodities.length !== commodityIds.length) throw httpError(404, 'Ada barang yang tidak ditemukan');
 
-    const reqId = randomUUID();
-    await conn.query(
-      'INSERT INTO restock_requests (id, retail_id, requested_by, status, note) VALUES (?, ?, ?, ?, ?)',
-      [reqId, retailId, requestedBy, 'REQUESTED', note]
-    );
+    const id = randomUUID();
+    tx.insert(restockRequests).values({
+      id,
+      retailId,
+      requestedBy,
+      status: 'REQUESTED',
+      note
+    }).run();
     for (const item of items) {
-      await conn.query(
-        'INSERT INTO restock_request_items (id, restock_request_id, commodity_id, quantity, received_quantity) VALUES (?, ?, ?, ?, 0)',
-        [randomUUID(), reqId, item.commodity_id, item.quantity]
-      );
+      tx.insert(restockRequestItems).values({
+        id: randomUUID(),
+        restockRequestId: id,
+        commodityId: item.commodity_id,
+        quantity: item.quantity,
+        receivedQuantity: 0
+      }).run();
     }
-    await conn.commit();
-    return getRestockRequest(reqId);
-  } catch (err) {
-    await conn.rollback();
-    throw err;
-  } finally {
-    conn.release();
-  }
+    return id;
+  });
+  return getRestockRequest(requestId);
 }
 
 async function listRestockRequests({ retailId, status }: { retailId?: string; status?: string } = {}) {
-  const where = [];
-  const params = [];
-  if (retailId) { where.push('rr.retail_id = ?'); params.push(retailId); }
-  if (status) { where.push('rr.status = ?'); params.push(String(status).toUpperCase()); }
-  const sql = `
-    SELECT rr.*, r.name AS retail_name,
-      (SELECT COUNT(*) FROM restock_request_items ri WHERE ri.restock_request_id = rr.id) AS item_count,
-      (SELECT COALESCE(SUM(ri.quantity),0) FROM restock_request_items ri WHERE ri.restock_request_id = rr.id) AS total_quantity
-    FROM restock_requests rr
-    JOIN retails r ON r.id = rr.retail_id
-    ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY rr.created_at DESC
-  `;
-  const [rows] = await pool.query<RowDataPacket[]>(sql, params);
-  return rows;
+  const conditions = [];
+  if (retailId) conditions.push(eq(restockRequests.retailId, retailId));
+  if (status) conditions.push(eq(restockRequests.status, String(status).toUpperCase()));
+
+  return db.select({
+    id: restockRequests.id,
+    retail_id: restockRequests.retailId,
+    requested_by: restockRequests.requestedBy,
+    status: restockRequests.status,
+    note: restockRequests.note,
+    created_at: restockRequests.createdAt,
+    updated_at: restockRequests.updatedAt,
+    received_at: restockRequests.receivedAt,
+    retail_name: retails.name,
+    item_count: sql<number>`(
+      SELECT COUNT(*) FROM restock_request_items ri
+      WHERE ri.restock_request_id = ${restockRequests.id}
+    )`,
+    total_quantity: sql<number>`(
+      SELECT COALESCE(SUM(ri.quantity), 0) FROM restock_request_items ri
+      WHERE ri.restock_request_id = ${restockRequests.id}
+    )`
+  }).from(restockRequests)
+    .innerJoin(retails, eq(restockRequests.retailId, retails.id))
+    .where(conditions.length ? and(...conditions) : undefined)
+    .orderBy(desc(restockRequests.createdAt))
+    .all();
 }
 
-async function getRestockRequest(id: string): Promise<(RestockRecord & { items: RowDataPacket[] }) | null> {
-  const [rows] = await pool.query<RestockRecord[]>(
-    `SELECT rr.*, r.name AS retail_name, r.code AS retail_code
-     FROM restock_requests rr JOIN retails r ON r.id = rr.retail_id WHERE rr.id = ?`,
-    [id]
-  );
-  if (!rows.length) return null;
-  const [items] = await pool.query<RowDataPacket[]>(
-    `SELECT ri.id, ri.commodity_id, c.sku, c.name, c.unit, ri.quantity, ri.received_quantity
-     FROM restock_request_items ri JOIN commodities c ON c.id = ri.commodity_id
-     WHERE ri.restock_request_id = ? ORDER BY c.name`,
-    [id]
-  );
-  return { ...rows[0], items };
+async function getRestockRequest(id: string) {
+  const request = db.select({
+    id: restockRequests.id,
+    retail_id: restockRequests.retailId,
+    requested_by: restockRequests.requestedBy,
+    status: restockRequests.status,
+    note: restockRequests.note,
+    created_at: restockRequests.createdAt,
+    updated_at: restockRequests.updatedAt,
+    received_at: restockRequests.receivedAt,
+    retail_name: retails.name,
+    retail_code: retails.code
+  }).from(restockRequests)
+    .innerJoin(retails, eq(restockRequests.retailId, retails.id))
+    .where(eq(restockRequests.id, id))
+    .get();
+  if (!request) return null;
+
+  const items = db.select({
+    id: restockRequestItems.id,
+    commodity_id: restockRequestItems.commodityId,
+    sku: commodities.sku,
+    name: commodities.name,
+    unit: commodities.unit,
+    quantity: restockRequestItems.quantity,
+    received_quantity: restockRequestItems.receivedQuantity
+  }).from(restockRequestItems)
+    .innerJoin(commodities, eq(restockRequestItems.commodityId, commodities.id))
+    .where(eq(restockRequestItems.restockRequestId, id))
+    .orderBy(asc(commodities.name))
+    .all();
+  return { ...request, items };
 }
 
 const allowedTransitions: Record<string, string[]> = {
@@ -118,68 +157,70 @@ const allowedTransitions: Record<string, string[]> = {
 
 async function updateRestockStatus(id: string, { status, note }: { status?: string; note?: string }) {
   const next = String(status || '').toUpperCase();
-  if (!['REQUESTED','APPROVED','SHIPPED','RECEIVED','CANCELLED'].includes(next)) {
+  if (!['REQUESTED', 'APPROVED', 'SHIPPED', 'RECEIVED', 'CANCELLED'].includes(next)) {
     throw httpError(400, 'Status restock tidak valid');
   }
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [rows] = await conn.query<RowDataPacket[]>('SELECT * FROM restock_requests WHERE id = ? FOR UPDATE', [id]);
-    if (!rows.length) throw httpError(404, 'Permintaan restock tidak ditemukan');
-    const req = rows[0];
-    if (req.status === next) {
-      await conn.commit();
-      return getRestockRequest(id);
-    }
-    if (!(allowedTransitions[req.status] || []).includes(next)) {
-      throw httpError(409, `Transisi status dari ${req.status} ke ${next} tidak diizinkan`);
+
+  db.transaction((tx) => {
+    const request = tx.select().from(restockRequests)
+      .where(eq(restockRequests.id, id))
+      .get();
+    if (!request) throw httpError(404, 'Permintaan restock tidak ditemukan');
+    if (request.status === next) return;
+    if (!(allowedTransitions[request.status] || []).includes(next)) {
+      throw httpError(409, `Transisi status dari ${request.status} ke ${next} tidak diizinkan`);
     }
 
     if (next === 'RECEIVED') {
-      const [items] = await conn.query<RowDataPacket[]>(
-        'SELECT commodity_id, quantity FROM restock_request_items WHERE restock_request_id = ? FOR UPDATE',
-        [id]
-      );
+      const items = tx.select({
+        commodityId: restockRequestItems.commodityId,
+        quantity: restockRequestItems.quantity
+      }).from(restockRequestItems)
+        .where(eq(restockRequestItems.restockRequestId, id))
+        .all();
       for (const item of items) {
-        const [stocks] = await conn.query<RowDataPacket[]>(
-          'SELECT id FROM retail_stocks WHERE retail_id = ? AND commodity_id = ? FOR UPDATE',
-          [req.retail_id, item.commodity_id]
-        );
-        if (stocks.length) {
-          await conn.query(
-            'UPDATE retail_stocks SET quantity = quantity + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-            [item.quantity, stocks[0].id]
-          );
+        const stock = tx.select().from(retailStocks).where(and(
+          eq(retailStocks.retailId, request.retailId),
+          eq(retailStocks.commodityId, item.commodityId)
+        )).get();
+        if (stock) {
+          tx.update(retailStocks).set({
+            quantity: sql`${retailStocks.quantity} + ${item.quantity}`,
+            updatedAt: sql`CURRENT_TIMESTAMP`
+          }).where(eq(retailStocks.id, stock.id)).run();
         } else {
-          await conn.query(
-            'INSERT INTO retail_stocks (id, retail_id, commodity_id, quantity, reserved, min_stock) VALUES (?, ?, ?, ?, 0, 5)',
-            [randomUUID(), req.retail_id, item.commodity_id, item.quantity]
-          );
+          tx.insert(retailStocks).values({
+            id: randomUUID(),
+            retailId: request.retailId,
+            commodityId: item.commodityId,
+            quantity: item.quantity,
+            reserved: 0,
+            minStock: 5
+          }).run();
         }
-        await conn.query(
-          'UPDATE restock_request_items SET received_quantity = quantity WHERE restock_request_id = ? AND commodity_id = ?',
-          [id, item.commodity_id]
-        );
+        tx.update(restockRequestItems).set({
+          receivedQuantity: item.quantity
+        }).where(and(
+          eq(restockRequestItems.restockRequestId, id),
+          eq(restockRequestItems.commodityId, item.commodityId)
+        )).run();
       }
-      await conn.query(
-        'UPDATE restock_requests SET status = ?, note = COALESCE(?, note), received_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [next, note || null, id]
-      );
-    } else {
-      await conn.query(
-        'UPDATE restock_requests SET status = ?, note = COALESCE(?, note), updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [next, note || null, id]
-      );
+      tx.update(restockRequests).set({
+        status: next,
+        ...(note ? { note } : {}),
+        receivedAt: sql`CURRENT_TIMESTAMP`,
+        updatedAt: sql`CURRENT_TIMESTAMP`
+      }).where(eq(restockRequests.id, id)).run();
+      return;
     }
 
-    await conn.commit();
-    return getRestockRequest(id);
-  } catch (err) {
-    await conn.rollback();
-    throw err;
-  } finally {
-    conn.release();
-  }
+    tx.update(restockRequests).set({
+      status: next,
+      ...(note ? { note } : {}),
+      updatedAt: sql`CURRENT_TIMESTAMP`
+    }).where(eq(restockRequests.id, id)).run();
+  });
+  return getRestockRequest(id);
 }
 
 export { createRestockRequest, listRestockRequests, getRestockRequest, updateRestockStatus };

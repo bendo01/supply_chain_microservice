@@ -1,5 +1,7 @@
 import { randomUUID } from 'crypto';
-import pool from '../config/db';
+import { and, asc, eq, sql } from 'drizzle-orm';
+import db from '../config/db';
+import { commodities, retailStocks, retails } from '../database/schema';
 
 interface StockInput {
   retailId?: string;
@@ -13,49 +15,58 @@ function httpError(status: number, message: string) {
 }
 
 async function listStocks({ retailId }: { retailId?: string } = {}) {
-  const params = [];
-  let sql = `
-    SELECT s.id, s.retail_id, r.name AS retail_name, s.commodity_id, c.sku, c.name AS commodity_name,
-           c.unit, c.selling_price, c.cost_price, s.quantity, s.reserved,
-           (s.quantity - s.reserved) AS available, s.min_stock, s.updated_at
-    FROM retail_stocks s
-    JOIN retails r ON r.id = s.retail_id
-    JOIN commodities c ON c.id = s.commodity_id
-  `;
-  if (retailId) {
-    sql += ' WHERE s.retail_id = ?';
-    params.push(retailId);
-  }
-  sql += ' ORDER BY r.name, c.name';
-  const [rows] = await pool.query<RowDataPacket[]>(sql, params);
-  return rows;
+  return db.select({
+    id: retailStocks.id,
+    retail_id: retailStocks.retailId,
+    retail_name: retails.name,
+    commodity_id: retailStocks.commodityId,
+    sku: commodities.sku,
+    commodity_name: commodities.name,
+    unit: commodities.unit,
+    selling_price: commodities.sellingPrice,
+    cost_price: commodities.costPrice,
+    quantity: retailStocks.quantity,
+    reserved: retailStocks.reserved,
+    available: sql<number>`${retailStocks.quantity} - ${retailStocks.reserved}`,
+    min_stock: retailStocks.minStock,
+    updated_at: retailStocks.updatedAt
+  })
+    .from(retailStocks)
+    .innerJoin(retails, eq(retailStocks.retailId, retails.id))
+    .innerJoin(commodities, eq(retailStocks.commodityId, commodities.id))
+    .where(retailId ? eq(retailStocks.retailId, retailId) : undefined)
+    .orderBy(asc(retails.name), asc(commodities.name))
+    .all();
 }
 
 async function upsertStock({ retailId, commodityId, quantity, minStock }: StockInput) {
   if (!retailId || !commodityId) throw httpError(400, 'retailId dan commodityId wajib diisi');
 
-  const [retails] = await pool.query<RowDataPacket[]>('SELECT id FROM retails WHERE id = ?', [retailId]);
-  if (!retails.length) throw httpError(404, 'Retail tidak ditemukan');
-  const [commodities] = await pool.query<RowDataPacket[]>('SELECT id FROM commodities WHERE id = ?', [commodityId]);
-  if (!commodities.length) throw httpError(404, 'Barang/komoditas tidak ditemukan');
+  const retail = db.select({ id: retails.id }).from(retails).where(eq(retails.id, retailId)).get();
+  if (!retail) throw httpError(404, 'Retail tidak ditemukan');
+  const commodity = db.select({ id: commodities.id })
+    .from(commodities)
+    .where(eq(commodities.id, commodityId))
+    .get();
+  if (!commodity) throw httpError(404, 'Barang/komoditas tidak ditemukan');
 
-  const [existing] = await pool.query<RowDataPacket[]>(
-    'SELECT id, quantity, reserved FROM retail_stocks WHERE retail_id = ? AND commodity_id = ?',
-    [retailId, commodityId]
-  );
+  const existing = db.select().from(retailStocks).where(and(
+    eq(retailStocks.retailId, retailId),
+    eq(retailStocks.commodityId, commodityId)
+  )).get();
 
-  if (existing.length) {
-    const row = existing[0];
-    const newQty = quantity == null ? row.quantity : Number(quantity);
+  if (existing) {
+    const newQty = quantity == null ? existing.quantity : Number(quantity);
     const newMin = minStock == null ? null : Number(minStock);
     if (!Number.isInteger(newQty) || newQty < 0) throw httpError(400, 'quantity harus bilangan bulat >= 0');
-    if (newQty < row.reserved) throw httpError(409, 'quantity tidak boleh lebih kecil dari reserved');
+    if (newQty < existing.reserved) throw httpError(409, 'quantity tidak boleh lebih kecil dari reserved');
     if (newMin != null && (!Number.isInteger(newMin) || newMin < 0)) throw httpError(400, 'minStock harus bilangan bulat >= 0');
-    await pool.query(
-      'UPDATE retail_stocks SET quantity = ?, min_stock = COALESCE(?, min_stock), updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      [newQty, newMin, row.id]
-    );
-    return { id: row.id, retail_id: retailId, commodity_id: commodityId, quantity: newQty };
+    db.update(retailStocks).set({
+      quantity: newQty,
+      ...(newMin == null ? {} : { minStock: newMin }),
+      updatedAt: sql`CURRENT_TIMESTAMP`
+    }).where(eq(retailStocks.id, existing.id)).run();
+    return { id: existing.id, retail_id: retailId, commodity_id: commodityId, quantity: newQty };
   }
 
   const qty = quantity == null ? 0 : Number(quantity);
@@ -63,33 +74,15 @@ async function upsertStock({ retailId, commodityId, quantity, minStock }: StockI
   if (!Number.isInteger(qty) || qty < 0) throw httpError(400, 'quantity harus bilangan bulat >= 0');
   if (!Number.isInteger(min) || min < 0) throw httpError(400, 'minStock harus bilangan bulat >= 0');
   const id = randomUUID();
-  await pool.query(
-    'INSERT INTO retail_stocks (id, retail_id, commodity_id, quantity, reserved, min_stock) VALUES (?, ?, ?, ?, 0, ?)',
-    [id, retailId, commodityId, qty, min]
-  );
+  db.insert(retailStocks).values({
+    id,
+    retailId,
+    commodityId,
+    quantity: qty,
+    reserved: 0,
+    minStock: min
+  }).run();
   return { id, retail_id: retailId, commodity_id: commodityId, quantity: qty, min_stock: min };
 }
 
-async function adjustStock(
-  conn: Awaited<ReturnType<typeof pool.getConnection>>,
-  retailId: string,
-  commodityId: string,
-  deltaQty: number,
-) {
-  const [rows] = await conn.query<RowDataPacket[]>(
-    'SELECT id, quantity, reserved, min_stock FROM retail_stocks WHERE retail_id = ? AND commodity_id = ? FOR UPDATE',
-    [retailId, commodityId]
-  );
-  if (!rows.length) throw httpError(404, `Stok barang ${commodityId} tidak ditemukan di retail ${retailId}`);
-  const stock = rows[0];
-  const available = stock.quantity - stock.reserved;
-  if (deltaQty < 0 && available < Math.abs(deltaQty)) {
-    throw httpError(409, `Stok tidak mencukupi untuk barang ${commodityId}`);
-  }
-  const newQty = stock.quantity + deltaQty;
-  if (newQty < 0 || newQty < stock.reserved) throw httpError(409, 'Perubahan stok tidak valid');
-  await conn.query('UPDATE retail_stocks SET quantity = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newQty, stock.id]);
-  return { ...stock, quantity: newQty, isLow: newQty <= stock.min_stock };
-}
-
-export { listStocks, upsertStock, adjustStock, httpError };
+export { listStocks, upsertStock, httpError };

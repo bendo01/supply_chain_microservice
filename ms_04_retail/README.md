@@ -11,12 +11,13 @@ Service **Retail** untuk tugas microservices rantai pasok. Bagian ini mencakup t
 
 ## Stack
 - TypeScript, Bun 1.4+, Express
-- SQLite (`bun:sqlite`, file `src/database/retail.sqlite`)
+- SQLite (`bun:sqlite`, file `src/database/retail.sqlite`) with Drizzle ORM
 
 ## Struktur
 - `src/database/schema.sqlite.sql`, `src/database/seed.sqlite.sql` — skema dan data contoh (2 retail, 4 komoditas, stok awal dengan UUID yang selaras dengan Gateway dan service lain)
-- `src/config/db.ts` — adaptor SQLite (`bun:sqlite`)
-- `src/services/` — logika bisnis TypeScript (retail, stock, sales/POS, restock, dashboard)
+- `src/database/schema.ts` — definisi tabel dan relasi Drizzle ORM
+- `src/config/db.ts` — koneksi Drizzle ke driver SQLite Bun
+- `src/services/` — logika bisnis TypeScript dan query Drizzle ORM (retail, stock, sales/POS, restock, dashboard)
 - `src/routes/index.ts` — definisi REST API `/api/*`
 - `src/server.ts` — bootstrap Express
 - `src/scripts/setup-db.ts` — membuat skema dan data contoh
@@ -54,6 +55,7 @@ Base URL: `/api`
   - `POST /sales` `{ retail_id, cashier_name?, payment_method?, status?, items:[{commodity_id, quantity}] }` — membuat transaksi (default COMPLETED), validasi & potong stok atomik, hitung total dari harga/HPP komoditas, beri warning jika stok menipis.
   - `GET /sales?retail_id=&status=&from=&to=&limit=`
   - `GET /sales/:id`
+  - `GET /sales/:id/receipt` — tampilkan struk transaksi yang dapat dicetak dari browser
   - `POST /sales/:id/pay` — selesaikan transaksi PENDING (release reservasi → deduct)
   - `POST /sales/:id/cancel` — batalkan (kembalikan stok jika COMPLETED, lepas reservasi jika PENDING)
   - `POST /kasir-jual` — endpoint kompatibilitas lama
@@ -70,5 +72,5 @@ Base URL: `/api`
 
 ## Catatan Integrasi Microservice
 - Dalam arsitektur penuh, request dari klien masuk lewat **Gateway** (`ms_01_gateway`, autentikasi JWT & otorisasi per peran) dan Gateway memanggil REST API service ini (`auth: none`).
-- Service ini sudah memisahkan concern (POS/sales, stock, restock, dashboard) dan memakai transaksi DB (`BEGIN IMMEDIATE`) untuk mencegah oversell pada stok.
+- Service ini sudah memisahkan concern (POS/sales, stock, restock, dashboard) dan memakai transaksi Drizzle untuk menjaga perubahan penjualan dan stok tetap atomik.
 - Untuk integrasi lanjutan: harga/HPP dapat diambil dari service **Commodity**, pembuatan/konsolidasi pembayaran dari **Payment** (`payment.paid/failed`), dan permintaan/pengiriman barang disinkronkan dengan **Warehouse/Distribution** melalui event/status (mis. `retail.stock.low`, `restock.requested`, `shipment.delivered`).

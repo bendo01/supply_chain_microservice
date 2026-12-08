@@ -1,6 +1,8 @@
 // Creates the SQLite database and loads sample data. Use --fresh to start over.
+import { count } from 'drizzle-orm';
 import fs from 'fs';
 import path from 'path';
+import { retails } from '../database/schema';
 
 async function main(): Promise<void> {
   const root = path.resolve(__dirname, '..');
@@ -14,12 +16,12 @@ async function main(): Promise<void> {
 
   const isNew = !fs.existsSync(file);
 
-  const { raw } = await import('../config/db');
+  const { default: db, raw } = await import('../config/db');
   raw.exec(fs.readFileSync(path.join(root, 'database/schema.sqlite.sql'), 'utf8'));
 
   if (isNew) {
-    const row = raw.prepare('SELECT COUNT(*) AS count FROM retails').get() as { count: number };
-    if (row.count === 0) {
+    const row = db.select({ count: count() }).from(retails).get();
+    if (row?.count === 0) {
       raw.exec(fs.readFileSync(path.join(root, 'database/seed.sqlite.sql'), 'utf8'));
     }
   }
