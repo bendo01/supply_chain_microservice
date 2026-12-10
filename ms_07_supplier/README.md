@@ -1,13 +1,16 @@
 # ms_07 Supplier (PHP)
 
-Supplier master data, supplier product offers, and the purchase-order lifecycle. Requires PHP 8.1+, PDO MySQL, and MySQL 8.0.16+ (for enforced `CHECK` constraints). The outbox relay also requires PHP cURL.
+Supplier master data, supplier product offers, and the purchase-order lifecycle. Requires PHP 8.1+, Composer, Doctrine ORM, PDO MySQL, and MySQL 8.0.16+ (for enforced `CHECK` constraints). The outbox relay also requires PHP cURL.
 
 ## Setup
 
-1. Import [`database/schema.sql`](database/schema.sql) into MySQL, or run `php bin/setup-database.php`.
-2. If `.env` does not exist, generate it with `php bin/generate-env.php`. The script refuses to overwrite an existing file. Set database credentials, `SUPPLIER_ADMIN_ID` to the supplier UUID, and `EVENT_PUBLISH_URL`. Keep `.env` private and never commit it.
-3. Configure Apache to allow `.htaccess` overrides and enable `mod_rewrite`, or run `php -S 127.0.0.1:8086 index.php` for local development.
-4. Configure the gateway `UPSTREAM_SUPPLIER` URL to point at this service. The gateway forwards trusted `X-Role` and `X-Supplier-Id` headers; set `TRUST_GATEWAY_HEADERS=true` only when this service is reachable exclusively through a trusted gateway/network. Direct requests can use the configured bearer tokens; set `SUPPLIER_ADMIN_ID` to bind the direct supplier-admin token to exactly one supplier.
+1. Run `composer install` to install Doctrine ORM and generate the autoloader.
+2. Import [`database/schema.sql`](database/schema.sql) into MySQL, or run `composer setup-db`.
+3. If `.env` does not exist, generate it with `php bin/generate-env.php`. The script refuses to overwrite an existing file. Set database credentials, `SUPPLIER_ADMIN_ID` to the supplier UUID, and `EVENT_PUBLISH_URL`. Keep `.env` private and never commit it.
+4. Configure Apache to allow `.htaccess` overrides and enable `mod_rewrite`, or run `php -S 127.0.0.1:8086 index.php` for local development.
+5. Configure the gateway `UPSTREAM_SUPPLIER` URL to point at this service. The gateway forwards trusted `X-Role` and `X-Supplier-Id` headers; set `TRUST_GATEWAY_HEADERS=true` only when this service is reachable exclusively through a trusted gateway/network. Direct requests can use the configured bearer tokens; set `SUPPLIER_ADMIN_ID` to bind the direct supplier-admin token to exactly one supplier.
+
+Application data access uses Doctrine ORM entities in `src/Entity`; the MySQL schema remains defined by `database/schema.sql`. The outbox relay uses Doctrine DBAL for row locking and retry updates.
 
 ### Windows scheduled publisher
 
@@ -98,11 +101,11 @@ Set `EVENT_PUBLISH_URL` and run `php bin/publish-outbox.php` periodically. Faile
 
 ## Integration tests
 
-Run `php tests/auth.php` for authentication and authorization checks; it does
+Run `composer test:auth` for authentication and authorization checks; it does
 not require a database.
 
-Run `php tests/run.php` with MySQL available and a database user allowed to
-create databases. The runner creates and resets `db_supplier_test` by default,
+Run `composer test:integration` with MySQL available and a database user
+allowed to create databases. The runner creates and resets `db_supplier_test` by default,
 or the database named by `TEST_DB_NAME` when it ends in `_test`. It drops the
 test tables before rebuilding them, so use a disposable test database and never
 point `TEST_DB_NAME` at a database containing data you need to keep. The

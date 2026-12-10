@@ -1,21 +1,32 @@
 {
-    "name": "supply-chain/supplier",
-    "description": "Supplier service",
-    "type": "project",
-    "require": {
-        "php": ">=8.1",
-        "ext-pdo_sqlite": "*"
-    },
-    "suggest": {
-        "ext-curl": "Needed by bin/publish-outbox.php"
-    },
-    "scripts": {
-        "serve": [
-            "Composer\\Config::disableProcessTimeout",
-            "@php -S 127.0.0.1:8086 index.php"
-        ],
-        "setup-db": "@php bin/setup-db.php",
-        "publish-outbox": "@php bin/publish-outbox.php",
-        "test": "@php tests/run.php"
+  "name": "supply-chain/ms-07-supplier",
+  "description": "Supplier service with Doctrine ORM",
+  "type": "project",
+  "require": {
+    "php": "^8.1",
+    "doctrine/orm": "^3.5",
+    "ext-json": "*",
+    "ext-pdo": "*",
+    "ext-pdo_mysql": "*",
+    "symfony/cache": "^6.4"
+  },
+  "suggest": {
+    "ext-curl": "Needed by bin/publish-outbox.php"
+  },
+  "autoload": {
+    "psr-4": {
+      "Supplier\\": "src/"
     }
+  },
+  "scripts": {
+    "serve": [
+      "Composer\\Config::disableProcessTimeout",
+      "@php -S 127.0.0.1:8086 index.php"
+    ],
+    "setup-db": "@php bin/setup-database.php",
+    "publish-outbox": "@php bin/publish-outbox.php",
+    "test": "@php tests/run.php",
+    "test:auth": "@php tests/auth.php",
+    "test:integration": "@php tests/run.php"
+  }
 }

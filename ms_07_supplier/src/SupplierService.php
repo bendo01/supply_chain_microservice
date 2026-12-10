@@ -3,62 +3,62 @@ declare(strict_types=1);
 
 namespace Supplier;
 
-use PDO;
-use PDOException;
-use Throwable;
+use DateTimeImmutable;
+use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\LockMode;
+use Doctrine\ORM\EntityManagerInterface;
+use Supplier\Entity\OutboxEvent;
+use Supplier\Entity\ProcessedEvent;
+use Supplier\Entity\PurchaseOrder;
+use Supplier\Entity\PurchaseOrderItem;
+use Supplier\Entity\Supplier;
+use Supplier\Entity\SupplierProduct;
 
 final class SupplierService
 {
-    public function __construct(private readonly PDO $db)
+    public function __construct(private EntityManagerInterface $entityManager)
     {
     }
 
     public function listSuppliers(): array
     {
-        return $this->db->query(
-            'SELECT id, code, name, contact, address, is_active, created_at, updated_at
-             FROM suppliers ORDER BY name, code'
-        )->fetchAll();
+        $suppliers = $this->entityManager->createQueryBuilder()
+            ->select('supplier')
+            ->from(Supplier::class, 'supplier')
+            ->orderBy('supplier.name')
+            ->addOrderBy('supplier.code')
+            ->getQuery()
+            ->getResult();
+
+        return array_map(fn(Supplier $supplier): array => $this->supplierData($supplier), $suppliers);
     }
 
     public function getSupplier(string $id): array
     {
-        $statement = $this->db->prepare(
-            'SELECT id, code, name, contact, address, is_active, created_at, updated_at
-             FROM suppliers WHERE id = ?'
-        );
-        $statement->execute([$id]);
-        $supplier = $statement->fetch();
-        if (!$supplier) {
-            throw new ApiException(404, 'Supplier not found');
-        }
-        return $supplier;
+        return $this->supplierData($this->findSupplier($id));
     }
 
     public function createSupplier(array $input): array
     {
         $this->rejectUnknownFields($input, ['code', 'name', 'contact', 'address', 'is_active']);
-        $code = $this->requiredString($input, 'code', 64);
-        $name = $this->requiredString($input, 'name', 150);
-        $contact = $this->nullableString($input, 'contact', 255);
-        $address = $this->nullableString($input, 'address', 65535);
-        $active = $this->boolean($input['is_active'] ?? true, 'is_active');
-        $id = $this->uuid();
+        $supplier = new Supplier(
+            $this->uuid(),
+            $this->requiredString($input, 'code', 64),
+            $this->requiredString($input, 'name', 150),
+            $this->nullableString($input, 'contact', 255),
+            $this->nullableString($input, 'address', 65535),
+            $this->boolean($input['is_active'] ?? true, 'is_active')
+        );
 
         try {
-            $statement = $this->db->prepare(
-                'INSERT INTO suppliers (id, code, name, contact, address, is_active)
-                 VALUES (?, ?, ?, ?, ?, ?)'
-            );
-            $statement->execute([$id, $code, $name, $contact, $address, $active ? 1 : 0]);
-        } catch (PDOException $exception) {
-            if ($this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'Supplier code already exists');
-            }
-            throw $exception;
+            $this->entityManager->persist($supplier);
+            $this->entityManager->flush();
+        } catch (UniqueConstraintViolationException $exception) {
+            throw new ApiException(409, 'Supplier code already exists', 0, $exception);
         }
 
-        return $this->getSupplier($id);
+        return $this->supplierData($supplier);
     }
 
     public function updateSupplier(string $id, array $input): array
@@ -67,50 +67,45 @@ final class SupplierService
         if ($input === []) {
             throw new ApiException(422, 'At least one supplier field is required');
         }
-        $this->getSupplier($id);
-        $fields = [];
-        $values = [];
-        foreach (['code', 'name', 'contact', 'address', 'is_active'] as $field) {
-            if (!array_key_exists($field, $input)) {
-                continue;
-            }
-            $value = match ($field) {
-                'code' => $this->requiredString($input, $field, 64),
-                'name' => $this->requiredString($input, $field, 150),
-                'contact' => $this->nullableString($input, $field, 255),
-                'address' => $this->nullableString($input, $field, 65535),
-                'is_active' => $this->boolean($input[$field], $field) ? 1 : 0,
-            };
-            $fields[] = "{$field} = ?";
-            $values[] = $value;
+
+        $supplier = $this->findSupplier($id);
+        if (array_key_exists('code', $input)) {
+            $supplier->setCode($this->requiredString($input, 'code', 64));
         }
-        $values[] = $id;
+        if (array_key_exists('name', $input)) {
+            $supplier->setName($this->requiredString($input, 'name', 150));
+        }
+        if (array_key_exists('contact', $input)) {
+            $supplier->setContact($this->nullableString($input, 'contact', 255));
+        }
+        if (array_key_exists('address', $input)) {
+            $supplier->setAddress($this->nullableString($input, 'address', 65535));
+        }
+        if (array_key_exists('is_active', $input)) {
+            $supplier->setActive($this->boolean($input['is_active'], 'is_active'));
+        }
 
         try {
-            $statement = $this->db->prepare('UPDATE suppliers SET ' . implode(', ', $fields) . ' WHERE id = ?');
-            $statement->execute($values);
-        } catch (PDOException $exception) {
-            if ($this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'Supplier code already exists');
-            }
-            throw $exception;
+            $this->entityManager->flush();
+        } catch (UniqueConstraintViolationException $exception) {
+            throw new ApiException(409, 'Supplier code already exists', 0, $exception);
         }
-        return $this->getSupplier($id);
+
+        return $this->supplierData($supplier);
     }
 
     public function deleteSupplier(string $id): void
     {
-        $statement = $this->db->prepare('DELETE FROM suppliers WHERE id = ?');
-        try {
-            $statement->execute([$id]);
-        } catch (PDOException $exception) {
-            if ($this->isForeignKeyViolation($exception)) {
-                throw new ApiException(409, 'Supplier has purchase orders and cannot be deleted');
-            }
-            throw $exception;
-        }
-        if ($statement->rowCount() !== 1) {
+        $supplier = $this->entityManager->find(Supplier::class, $id);
+        if (!$supplier instanceof Supplier) {
             throw new ApiException(404, 'Supplier not found');
+        }
+
+        $this->entityManager->remove($supplier);
+        try {
+            $this->entityManager->flush();
+        } catch (ForeignKeyConstraintViolationException $exception) {
+            throw new ApiException(409, 'Supplier has purchase orders and cannot be deleted', 0, $exception);
         }
     }
 
@@ -124,33 +119,47 @@ final class SupplierService
             throw new ApiException(422, 'commodity_id is required');
         }
 
-        $sql = 'SELECT sp.id, sp.supplier_id, s.code AS supplier_code, s.name AS supplier_name,
-                       sp.commodity_id, sp.price, sp.lead_time_days, sp.created_at, sp.updated_at
-                FROM supplier_products sp
-                JOIN suppliers s ON s.id = sp.supplier_id
-                WHERE 1 = 1';
-        $values = [];
+        $query = $this->entityManager->createQueryBuilder()
+            ->select(
+                'product.id AS id',
+                'IDENTITY(product.supplier) AS supplier_id',
+                'supplier.code AS supplier_code',
+                'supplier.name AS supplier_name',
+                'product.commodityId AS commodity_id',
+                'product.price AS price',
+                'product.leadTimeDays AS lead_time_days',
+                'product.createdAt AS created_at',
+                'product.updatedAt AS updated_at'
+            )
+            ->from(SupplierProduct::class, 'product')
+            ->join('product.supplier', 'supplier');
+
         if ($role === 'SUPPLIER_ADMIN') {
-            $sql .= ' AND sp.supplier_id = ?';
-            $values[] = $this->ownedSupplierId($supplierId);
+            $query->andWhere('product.supplier = :supplier')
+                ->setParameter('supplier', $this->ownedSupplier($supplierId));
         } elseif (isset($filters['supplier_id'])) {
             if (!is_string($filters['supplier_id']) || trim($filters['supplier_id']) === '') {
                 throw new ApiException(422, 'supplier_id must be a non-empty string');
             }
-            $sql .= ' AND sp.supplier_id = ?';
-            $values[] = $this->supplierByReference(trim($filters['supplier_id']))['id'];
+            $query->andWhere('product.supplier = :supplier')
+                ->setParameter('supplier', $this->supplierByReference(trim($filters['supplier_id'])));
         }
+
         if ($role === 'WAREHOUSE_MANAGER') {
-            $sql .= ' AND s.is_active = 1';
+            $query->andWhere('supplier.active = true');
         }
         if ($commodityId !== null) {
-            $sql .= ' AND sp.commodity_id = ?';
-            $values[] = trim($commodityId);
+            $query->andWhere('product.commodityId = :commodityId')
+                ->setParameter('commodityId', trim($commodityId));
         }
-        $sql .= ' ORDER BY sp.commodity_id, sp.price, s.name';
-        $statement = $this->db->prepare($sql);
-        $statement->execute($values);
-        return $statement->fetchAll();
+
+        $rows = $query->orderBy('product.commodityId')
+            ->addOrderBy('product.price')
+            ->addOrderBy('supplier.name')
+            ->getQuery()
+            ->getArrayResult();
+
+        return array_map(fn(array $row): array => $this->dateFields($row, ['created_at', 'updated_at']), $rows);
     }
 
     public function createSupplierProduct(array $input, string $role, ?string $supplierId): array
@@ -161,42 +170,33 @@ final class SupplierService
             throw new ApiException(422, 'supplier_id is required');
         }
         $supplier = $this->supplierByReference(trim($supplierRef), true);
-        $this->assertSupplierOwnership($role, $supplierId, $supplier['id']);
-        $commodityId = $this->requiredString($input, 'commodity_id', 128);
-        $price = $this->price($input['price'] ?? null);
-        $leadTime = $this->nonNegativeInteger($input['lead_time_days'] ?? null, 'lead_time_days');
-        $id = $this->uuid();
+        $this->assertSupplierOwnership($role, $supplierId, $supplier->getId());
+        $product = new SupplierProduct(
+            $this->uuid(),
+            $supplier,
+            $this->requiredString($input, 'commodity_id', 128),
+            $this->price($input['price'] ?? null),
+            $this->nonNegativeInteger($input['lead_time_days'] ?? null, 'lead_time_days')
+        );
 
         try {
-            $statement = $this->db->prepare(
-                'INSERT INTO supplier_products (id, supplier_id, commodity_id, price, lead_time_days)
-                 VALUES (?, ?, ?, ?, ?)'
-            );
-            $statement->execute([$id, $supplier['id'], $commodityId, $price, $leadTime]);
-        } catch (PDOException $exception) {
-            if ($this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'This commodity already exists in the supplier catalog');
-            }
-            throw $exception;
+            $this->entityManager->persist($product);
+            $this->entityManager->flush();
+        } catch (UniqueConstraintViolationException $exception) {
+            throw new ApiException(409, 'This commodity already exists in the supplier catalog', 0, $exception);
         }
-        return $this->getSupplierProduct($id, $role, $supplierId);
+
+        return $this->supplierProductData($product);
     }
 
     public function getSupplierProduct(string $id, string $role, ?string $supplierId): array
     {
-        $statement = $this->db->prepare(
-            'SELECT sp.id, sp.supplier_id, s.code AS supplier_code, s.name AS supplier_name,
-                    sp.commodity_id, sp.price, sp.lead_time_days, sp.created_at, sp.updated_at
-             FROM supplier_products sp JOIN suppliers s ON s.id = sp.supplier_id
-             WHERE sp.id = ?'
-        );
-        $statement->execute([$id]);
-        $product = $statement->fetch();
-        if (!$product) {
+        $product = $this->entityManager->find(SupplierProduct::class, $id);
+        if (!$product instanceof SupplierProduct) {
             throw new ApiException(404, 'Supplier product not found');
         }
-        $this->assertSupplierOwnership($role, $supplierId, $product['supplier_id']);
-        return $product;
+        $this->assertSupplierOwnership($role, $supplierId, $product->getSupplier()->getId());
+        return $this->supplierProductData($product);
     }
 
     public function updateSupplierProduct(string $id, array $input, string $role, ?string $supplierId): array
@@ -205,92 +205,100 @@ final class SupplierService
         if ($input === []) {
             throw new ApiException(422, 'At least one supplier product field is required');
         }
-        $this->getSupplierProduct($id, $role, $supplierId);
-        $fields = [];
-        $values = [];
+
+        $product = $this->entityManager->find(SupplierProduct::class, $id);
+        if (!$product instanceof SupplierProduct) {
+            throw new ApiException(404, 'Supplier product not found');
+        }
+        $this->assertSupplierOwnership($role, $supplierId, $product->getSupplier()->getId());
+
         if (array_key_exists('commodity_id', $input)) {
-            $fields[] = 'commodity_id = ?';
-            $values[] = $this->requiredString($input, 'commodity_id', 128);
+            $product->setCommodityId($this->requiredString($input, 'commodity_id', 128));
         }
         if (array_key_exists('price', $input)) {
-            $fields[] = 'price = ?';
-            $values[] = $this->price($input['price']);
+            $product->setPrice($this->price($input['price']));
         }
         if (array_key_exists('lead_time_days', $input)) {
-            $fields[] = 'lead_time_days = ?';
-            $values[] = $this->nonNegativeInteger($input['lead_time_days'], 'lead_time_days');
+            $product->setLeadTimeDays($this->nonNegativeInteger($input['lead_time_days'], 'lead_time_days'));
         }
-        $values[] = $id;
 
         try {
-            $statement = $this->db->prepare(
-                'UPDATE supplier_products SET ' . implode(', ', $fields) . ' WHERE id = ?'
-            );
-            $statement->execute($values);
-        } catch (PDOException $exception) {
-            if ($this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'This commodity already exists in the supplier catalog');
-            }
-            throw $exception;
+            $this->entityManager->flush();
+        } catch (UniqueConstraintViolationException $exception) {
+            throw new ApiException(409, 'This commodity already exists in the supplier catalog', 0, $exception);
         }
-        return $this->getSupplierProduct($id, $role, $supplierId);
+
+        return $this->supplierProductData($product);
     }
 
     public function deleteSupplierProduct(string $id, string $role, ?string $supplierId): void
     {
-        $this->getSupplierProduct($id, $role, $supplierId);
-        $this->db->prepare('DELETE FROM supplier_products WHERE id = ?')->execute([$id]);
+        $product = $this->entityManager->find(SupplierProduct::class, $id);
+        if (!$product instanceof SupplierProduct) {
+            throw new ApiException(404, 'Supplier product not found');
+        }
+        $this->assertSupplierOwnership($role, $supplierId, $product->getSupplier()->getId());
+        $this->entityManager->remove($product);
+        $this->entityManager->flush();
     }
 
     public function listPurchaseOrders(array $filters, string $role, ?string $supplierId): array
     {
-        $sql = 'SELECT id, po_number, supplier_id, warehouse_id, purchase_request_id, status, total,
-                       created_at, updated_at FROM purchase_orders WHERE 1 = 1';
-        $values = [];
+        $query = $this->entityManager->createQueryBuilder()
+            ->select(
+                'purchaseOrder.id AS id',
+                'purchaseOrder.poNumber AS po_number',
+                'IDENTITY(purchaseOrder.supplier) AS supplier_id',
+                'purchaseOrder.warehouseId AS warehouse_id',
+                'purchaseOrder.purchaseRequestId AS purchase_request_id',
+                'purchaseOrder.status AS status',
+                'purchaseOrder.total AS total',
+                'purchaseOrder.createdAt AS created_at',
+                'purchaseOrder.updatedAt AS updated_at'
+            )
+            ->from(PurchaseOrder::class, 'purchaseOrder');
+
         if ($role === 'SUPPLIER_ADMIN') {
-            $sql .= ' AND supplier_id = ?';
-            $values[] = $this->ownedSupplierId($supplierId);
+            $query->andWhere('purchaseOrder.supplier = :supplier')
+                ->setParameter('supplier', $this->ownedSupplier($supplierId));
         } elseif (isset($filters['supplier_id'])) {
             if (!is_string($filters['supplier_id']) || trim($filters['supplier_id']) === '') {
                 throw new ApiException(422, 'supplier_id must be a non-empty string');
             }
-            $sql .= ' AND supplier_id = ?';
-            $values[] = $this->supplierByReference(trim($filters['supplier_id']))['id'];
+            $query->andWhere('purchaseOrder.supplier = :supplier')
+                ->setParameter('supplier', $this->supplierByReference(trim($filters['supplier_id'])));
         }
         if (isset($filters['status'])) {
             $status = strtoupper((string) $filters['status']);
             if (!in_array($status, ['CREATED', 'CONFIRMED', 'SHIPPED', 'DELIVERED', 'CANCELLED'], true)) {
                 throw new ApiException(422, 'Invalid purchase order status filter');
             }
-            $sql .= ' AND status = ?';
-            $values[] = $status;
+            $query->andWhere('purchaseOrder.status = :status')->setParameter('status', $status);
         }
         if (isset($filters['purchase_request_id'])) {
             if (!is_string($filters['purchase_request_id']) || trim($filters['purchase_request_id']) === '') {
                 throw new ApiException(422, 'purchase_request_id must be a non-empty string');
             }
-            $sql .= ' AND purchase_request_id = ?';
-            $values[] = trim($filters['purchase_request_id']);
+            $query->andWhere('purchaseOrder.purchaseRequestId = :requestId')
+                ->setParameter('requestId', trim($filters['purchase_request_id']));
         }
-        $sql .= ' ORDER BY created_at DESC, id DESC LIMIT 100';
-        $statement = $this->db->prepare($sql);
-        $statement->execute($values);
-        return $statement->fetchAll();
+
+        $rows = $query->orderBy('purchaseOrder.createdAt', 'DESC')
+            ->addOrderBy('purchaseOrder.id', 'DESC')
+            ->setMaxResults(100)
+            ->getQuery()
+            ->getArrayResult();
+
+        return array_map(fn(array $row): array => $this->dateFields($row, ['created_at', 'updated_at']), $rows);
     }
 
     public function getPurchaseOrder(string $id, string $role, ?string $supplierId): array
     {
         $order = $this->findPurchaseOrder($id);
         if ($role === 'SUPPLIER_ADMIN') {
-            $this->assertSupplierOwnership($role, $supplierId, $order['supplier_id']);
+            $this->assertSupplierOwnership($role, $supplierId, $order->getSupplier()->getId());
         }
-        $items = $this->db->prepare(
-            'SELECT id, commodity_id, warehouse_id, quantity, unit_price
-             FROM purchase_order_items WHERE purchase_order_id = ? ORDER BY commodity_id, id'
-        );
-        $items->execute([$id]);
-        $order['items'] = $items->fetchAll();
-        return $order;
+        return $this->purchaseOrderData($order);
     }
 
     public function transitionPurchaseOrder(
@@ -305,44 +313,30 @@ final class SupplierService
             'DELIVERED' => ['SHIPPED'],
             'CANCELLED' => ['CREATED'],
         ];
-        $this->db->beginTransaction();
-        try {
-            $statement = $this->db->prepare(
-                'SELECT id, po_number, supplier_id, warehouse_id, purchase_request_id, status, total,
-                        created_at, updated_at
-                 FROM purchase_orders WHERE id = ? FOR UPDATE'
-            );
-            $statement->execute([$id]);
-            $order = $statement->fetch();
-            if (!$order) {
+
+        $this->transaction(function () use ($id, $nextStatus, $role, $supplierId, $transitions): void {
+            $order = $this->entityManager->find(PurchaseOrder::class, $id, LockMode::PESSIMISTIC_WRITE);
+            if (!$order instanceof PurchaseOrder) {
                 throw new ApiException(404, 'Purchase order not found');
             }
             if ($role === 'SUPPLIER_ADMIN') {
-                $this->assertSupplierOwnership($role, $supplierId, $order['supplier_id']);
+                $this->assertSupplierOwnership($role, $supplierId, $order->getSupplier()->getId());
             }
-            if (!in_array($order['status'], $transitions[$nextStatus] ?? [], true)) {
+            if (!in_array($order->getStatus(), $transitions[$nextStatus] ?? [], true)) {
                 throw new ApiException(
                     409,
-                    "Invalid purchase order transition {$order['status']} -> {$nextStatus}"
+                    "Invalid purchase order transition {$order->getStatus()} -> {$nextStatus}"
                 );
             }
 
-            $update = $this->db->prepare(
-                'UPDATE purchase_orders SET status = ? WHERE id = ? AND status = ?'
-            );
-            $update->execute([$nextStatus, $id, $order['status']]);
-            if ($update->rowCount() !== 1) {
-                throw new ApiException(409, 'Purchase order status changed concurrently');
-            }
-            $order['status'] = $nextStatus;
-            $this->addOutbox('po.' . strtolower($nextStatus), $this->eventPayload($order));
-            $this->db->commit();
-        } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
-            throw $exception;
-        }
+            $order->setStatus($nextStatus);
+            $this->entityManager->persist(new OutboxEvent(
+                $this->uuid(),
+                'po.' . strtolower($nextStatus),
+                $this->eventPayload($order)
+            ));
+        });
+
         return $this->getPurchaseOrder($id, $role, $supplierId);
     }
 
@@ -355,44 +349,46 @@ final class SupplierService
             || $eventType !== 'po.requested' || !is_array($payload) || array_is_list($payload)) {
             throw new ApiException(422, 'A valid po.requested event_id and object payload are required');
         }
+        $eventId = trim($eventId);
 
-        $this->db->beginTransaction();
-        try {
-            try {
-                $processed = $this->db->prepare(
-                    'INSERT INTO processed_events (event_id, event_type) VALUES (?, ?)'
-                );
-                $processed->execute([trim($eventId), $eventType]);
-            } catch (PDOException $exception) {
-                if ($this->isDuplicateKey($exception)) {
-                    $this->db->rollBack();
-                    return ['duplicate' => true, 'event_id' => trim($eventId)];
-                }
-                throw $exception;
-            }
-
-            $orderId = $this->createPurchaseOrderFromRequest($payload);
-            $this->db->commit();
-            return ['duplicate' => false, 'event_id' => trim($eventId), 'purchase_order' => $this->findPurchaseOrder($orderId)];
-        } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
-            if ($exception instanceof PDOException && $this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'Purchase request already has a purchase order');
-            }
-            throw $exception;
+        if ($this->entityManager->find(ProcessedEvent::class, $eventId) instanceof ProcessedEvent) {
+            return ['duplicate' => true, 'event_id' => $eventId];
         }
+
+        try {
+            $orderId = $this->transaction(function () use ($eventId, $eventType, $payload): string {
+                if ($this->entityManager->find(ProcessedEvent::class, $eventId) instanceof ProcessedEvent) {
+                    return '';
+                }
+
+                $this->entityManager->persist(new ProcessedEvent($eventId, $eventType));
+                $this->entityManager->flush();
+                return $this->createPurchaseOrderFromRequest($payload)->getId();
+            });
+        } catch (UniqueConstraintViolationException $exception) {
+            $this->entityManager = Database::entityManager();
+            if ($this->entityManager->find(ProcessedEvent::class, $eventId) instanceof ProcessedEvent) {
+                return ['duplicate' => true, 'event_id' => $eventId];
+            }
+            throw new ApiException(409, 'Purchase request already has a purchase order', 0, $exception);
+        }
+
+        if ($orderId === '') {
+            return ['duplicate' => true, 'event_id' => $eventId];
+        }
+        $purchaseOrder = $this->purchaseOrderData($this->findPurchaseOrder($orderId));
+        unset($purchaseOrder['items']);
+        return [
+            'duplicate' => false,
+            'event_id' => $eventId,
+            'purchase_order' => $purchaseOrder,
+        ];
     }
 
-    private function createPurchaseOrderFromRequest(array $payload): string
+    private function createPurchaseOrderFromRequest(array $payload): PurchaseOrder
     {
-        if (!$this->db->inTransaction()) {
-            throw new ApiException(409, 'Purchase order creation requires an active transaction');
-        }
         $requestId = $this->requiredString($payload, 'purchase_request_id', 128);
-        $supplierRef = $this->requiredString($payload, 'supplier_id', 64);
-        $supplier = $this->supplierByReference($supplierRef, true);
+        $supplier = $this->supplierByReference($this->requiredString($payload, 'supplier_id', 64), true);
         if (!isset($payload['items']) || !is_array($payload['items']) || !array_is_list($payload['items'])
             || $payload['items'] === []) {
             throw new ApiException(422, 'Event items must be a non-empty array');
@@ -432,140 +428,217 @@ final class SupplierService
                 'quantity' => $quantity,
             ];
         }
-        usort($items, static fn(array $left, array $right): int =>
-            [$left['commodity_id'], $left['warehouse_id'] ?? ''] <=> [$right['commodity_id'], $right['warehouse_id'] ?? '']
+        usort(
+            $items,
+            static fn(array $left, array $right): int =>
+                [$left['commodity_id'], $left['warehouse_id'] ?? '']
+                <=> [$right['commodity_id'], $right['warehouse_id'] ?? '']
         );
 
         $warehouseIds = array_values(array_unique(array_map(
             static fn(array $item): string => $item['warehouse_id'] ?? '',
             $items
         )));
-        $headerWarehouseId = count($warehouseIds) === 1 && $warehouseIds[0] !== '' ? $warehouseIds[0] : null;
-
-        $orderId = $this->uuid();
-        $poNumber = 'PO-' . gmdate('Ymd') . '-' . strtoupper(substr(str_replace('-', '', $orderId), 0, 8));
-        $insertOrder = $this->db->prepare(
-            'INSERT INTO purchase_orders
-             (id, po_number, supplier_id, warehouse_id, purchase_request_id, status, total)
-             VALUES (?, ?, ?, ?, ?, ?, 0)'
-        );
-        $insertOrder->execute([$orderId, $poNumber, $supplier['id'], $headerWarehouseId, $requestId, 'CREATED']);
+        $headerWarehouseId = count($warehouseIds) === 1 && $warehouseIds[0] !== ''
+            ? $warehouseIds[0]
+            : null;
 
         $commodityIds = array_values(array_unique(array_column($items, 'commodity_id')));
-        $placeholders = implode(', ', array_fill(0, count($commodityIds), '?'));
-        $offersStatement = $this->db->prepare(
-            "SELECT commodity_id, price FROM supplier_products
-             WHERE supplier_id = ? AND commodity_id IN ({$placeholders})"
-        );
-        $offersStatement->execute(array_merge([$supplier['id']], $commodityIds));
-        $offers = [];
-        foreach ($offersStatement->fetchAll() as $offer) {
-            $offers[$offer['commodity_id']] = $offer['price'];
+        $offers = $this->entityManager->createQueryBuilder()
+            ->select('product.commodityId AS commodity_id', 'product.price AS price')
+            ->from(SupplierProduct::class, 'product')
+            ->where('product.supplier = :supplier')
+            ->andWhere('product.commodityId IN (:commodityIds)')
+            ->setParameter('supplier', $supplier)
+            ->setParameter('commodityIds', $commodityIds)
+            ->getQuery()
+            ->getArrayResult();
+        $prices = [];
+        foreach ($offers as $offer) {
+            $prices[$offer['commodity_id']] = $offer['price'];
         }
 
-        $itemPlaceholders = [];
-        $itemParameters = [];
+        $orderId = $this->uuid();
+        $order = new PurchaseOrder(
+            $orderId,
+            'PO-' . gmdate('Ymd') . '-' . strtoupper(substr(str_replace('-', '', $orderId), 0, 8)),
+            $supplier,
+            $headerWarehouseId,
+            $requestId,
+            'CREATED'
+        );
         foreach ($items as $item) {
-            if (!isset($offers[$item['commodity_id']])) {
+            if (!isset($prices[$item['commodity_id']])) {
                 throw new ApiException(422, 'Supplier has no catalog price for commodity ' . $item['commodity_id']);
             }
-            $itemPlaceholders[] = '(?, ?, ?, ?, ?, ?)';
-            array_push(
-                $itemParameters,
+            $order->addItem(new PurchaseOrderItem(
                 $this->uuid(),
-                $orderId,
+                $order,
                 $item['commodity_id'],
                 $item['warehouse_id'],
                 $item['quantity'],
-                $offers[$item['commodity_id']]
-            );
+                (string) $prices[$item['commodity_id']]
+            ));
         }
-        $insertItems = $this->db->prepare(
-            'INSERT INTO purchase_order_items
-             (id, purchase_order_id, commodity_id, warehouse_id, quantity, unit_price)
-             VALUES ' . implode(', ', $itemPlaceholders)
-        );
-        $insertItems->execute($itemParameters);
 
-        $totalQuery = $this->db->prepare(
-            'SELECT COALESCE(SUM(quantity * unit_price), 0)
-             FROM purchase_order_items WHERE purchase_order_id = ?'
-        );
-        $totalQuery->execute([$orderId]);
-        $total = (string) $totalQuery->fetchColumn();
+        $this->entityManager->persist($order);
+        $this->entityManager->flush();
+        $total = (string) $this->entityManager->createQueryBuilder()
+            ->select('COALESCE(SUM(item.quantity * item.unitPrice), 0)')
+            ->from(PurchaseOrderItem::class, 'item')
+            ->where('item.purchaseOrder = :order')
+            ->setParameter('order', $order)
+            ->getQuery()
+            ->getSingleScalarResult();
         $totalDigits = preg_replace('/\D/', '', $total);
         $maximumTotal = '99999999999999';
         if ($totalDigits === null || strlen($totalDigits) > strlen($maximumTotal)
             || (strlen($totalDigits) === strlen($maximumTotal) && strcmp($totalDigits, $maximumTotal) > 0)) {
             throw new ApiException(422, 'Purchase order total exceeds the supported maximum');
         }
-        $this->db->prepare('UPDATE purchase_orders SET total = ? WHERE id = ?')
-            ->execute([$total, $orderId]);
-        return $orderId;
+        $order->setTotal($total);
+        $this->entityManager->flush();
+
+        return $order;
     }
 
-    private function eventPayload(array $order): array
+    private function supplierData(Supplier $supplier): array
     {
-        $items = $this->db->prepare(
-            'SELECT commodity_id, warehouse_id, quantity, unit_price
-             FROM purchase_order_items WHERE purchase_order_id = ? ORDER BY commodity_id, id'
-        );
-        $items->execute([$order['id']]);
         return [
-            'po_id' => $order['id'],
-            'po_number' => $order['po_number'],
-            'purchase_request_id' => $order['purchase_request_id'],
-            'supplier_id' => $order['supplier_id'],
-            'warehouse_id' => $order['warehouse_id'],
-            'status' => $order['status'],
-            'items' => $items->fetchAll(),
+            'id' => $supplier->getId(),
+            'code' => $supplier->getCode(),
+            'name' => $supplier->getName(),
+            'contact' => $supplier->getContact(),
+            'address' => $supplier->getAddress(),
+            'is_active' => $supplier->isActive() ? 1 : 0,
+            'created_at' => $supplier->getCreatedAt()->format('Y-m-d H:i:s'),
+            'updated_at' => $supplier->getUpdatedAt()->format('Y-m-d H:i:s'),
         ];
     }
 
-    private function findPurchaseOrder(string $id): array
+    private function supplierProductData(SupplierProduct $product): array
     {
-        $statement = $this->db->prepare(
-            'SELECT id, po_number, supplier_id, warehouse_id, purchase_request_id, status, total,
-                    created_at, updated_at
-             FROM purchase_orders WHERE id = ?'
+        $supplier = $product->getSupplier();
+        return [
+            'id' => $product->getId(),
+            'supplier_id' => $supplier->getId(),
+            'supplier_code' => $supplier->getCode(),
+            'supplier_name' => $supplier->getName(),
+            'commodity_id' => $product->getCommodityId(),
+            'price' => $product->getPrice(),
+            'lead_time_days' => $product->getLeadTimeDays(),
+            'created_at' => $product->getCreatedAt()->format('Y-m-d H:i:s'),
+            'updated_at' => $product->getUpdatedAt()->format('Y-m-d H:i:s'),
+        ];
+    }
+
+    private function purchaseOrderData(PurchaseOrder $order): array
+    {
+        $data = [
+            'id' => $order->getId(),
+            'po_number' => $order->getPoNumber(),
+            'supplier_id' => $order->getSupplier()->getId(),
+            'warehouse_id' => $order->getWarehouseId(),
+            'purchase_request_id' => $order->getPurchaseRequestId(),
+            'status' => $order->getStatus(),
+            'total' => $order->getTotal(),
+            'created_at' => $order->getCreatedAt()->format('Y-m-d H:i:s'),
+            'updated_at' => $order->getUpdatedAt()->format('Y-m-d H:i:s'),
+        ];
+        $data['items'] = [];
+        foreach ($order->getItems() as $item) {
+            $data['items'][] = [
+                'id' => $item->getId(),
+                'commodity_id' => $item->getCommodityId(),
+                'warehouse_id' => $item->getWarehouseId(),
+                'quantity' => $item->getQuantity(),
+                'unit_price' => $item->getUnitPrice(),
+            ];
+        }
+        usort(
+            $data['items'],
+            static fn(array $left, array $right): int =>
+                [$left['commodity_id'], $left['id']] <=> [$right['commodity_id'], $right['id']]
         );
-        $statement->execute([$id]);
-        $order = $statement->fetch();
-        if (!$order) {
+        return $data;
+    }
+
+    private function eventPayload(PurchaseOrder $order): array
+    {
+        $data = $this->purchaseOrderData($order);
+        $items = $data['items'];
+        $data['po_id'] = $data['id'];
+        unset($data['id']);
+        unset($data['total'], $data['created_at'], $data['updated_at'], $data['items']);
+        $data['items'] = array_map(
+            static function (array $item): array {
+                unset($item['id']);
+                return $item;
+            },
+            $items
+        );
+        return $data;
+    }
+
+    private function transaction(callable $operation): mixed
+    {
+        $connection = $this->entityManager->getConnection();
+        $connection->beginTransaction();
+        try {
+            $result = $operation();
+            $this->entityManager->flush();
+            $connection->commit();
+            return $result;
+        } catch (\Throwable $exception) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            if ($this->entityManager->isOpen()) {
+                $this->entityManager->clear();
+            }
+            throw $exception;
+        }
+    }
+
+    private function findSupplier(string $id): Supplier
+    {
+        $supplier = $this->entityManager->find(Supplier::class, $id);
+        if (!$supplier instanceof Supplier) {
+            throw new ApiException(404, 'Supplier not found');
+        }
+        return $supplier;
+    }
+
+    private function findPurchaseOrder(string $id): PurchaseOrder
+    {
+        $order = $this->entityManager->find(PurchaseOrder::class, $id);
+        if (!$order instanceof PurchaseOrder) {
             throw new ApiException(404, 'Purchase order not found');
         }
         return $order;
     }
 
-    private function supplierByReference(string $reference, bool $requireActive = false): array
+    private function supplierByReference(string $reference, bool $requireActive = false): Supplier
     {
-        $statement = $this->db->prepare(
-            'SELECT id, code, is_active FROM suppliers WHERE id = ? LIMIT 1'
-        );
-        $statement->execute([$reference]);
-        $supplier = $statement->fetch();
-        if (!$supplier) {
-            $statement = $this->db->prepare(
-                'SELECT id, code, is_active FROM suppliers WHERE code = ? LIMIT 1'
-            );
-            $statement->execute([$reference]);
-            $supplier = $statement->fetch();
+        $supplier = $this->entityManager->find(Supplier::class, $reference);
+        if (!$supplier instanceof Supplier) {
+            $supplier = $this->entityManager->getRepository(Supplier::class)->findOneBy(['code' => $reference]);
         }
-        if (!$supplier) {
+        if (!$supplier instanceof Supplier) {
             throw new ApiException(404, 'Supplier not found');
         }
-        if ($requireActive && !(bool) $supplier['is_active']) {
+        if ($requireActive && !$supplier->isActive()) {
             throw new ApiException(409, 'Supplier is inactive');
         }
         return $supplier;
     }
 
-    private function ownedSupplierId(?string $supplierId): string
+    private function ownedSupplier(?string $supplierId): Supplier
     {
         if ($supplierId === null || $supplierId === '') {
             throw new ApiException(403, 'Supplier scope is required');
         }
-        return $this->supplierByReference($supplierId)['id'];
+        return $this->supplierByReference($supplierId);
     }
 
     private function assertSupplierOwnership(string $role, ?string $supplierId, string $recordSupplierId): void
@@ -576,22 +649,20 @@ final class SupplierService
         if ($supplierId === null || $supplierId === '') {
             throw new ApiException(403, 'Supplier scope is required');
         }
-        $owned = $this->supplierByReference($supplierId)['id'];
+        $owned = $this->supplierByReference($supplierId)->getId();
         if (!hash_equals($owned, $recordSupplierId)) {
             throw new ApiException(404, 'Resource not found');
         }
     }
 
-    private function addOutbox(string $type, array $payload): void
+    private function dateFields(array $row, array $fields): array
     {
-        $statement = $this->db->prepare(
-            'INSERT INTO outbox_events (id, event_type, payload) VALUES (?, ?, ?)'
-        );
-        $statement->execute([
-            $this->uuid(),
-            $type,
-            json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
-        ]);
+        foreach ($fields as $field) {
+            if ($row[$field] instanceof DateTimeImmutable) {
+                $row[$field] = $row[$field]->format('Y-m-d H:i:s');
+            }
+        }
+        return $row;
     }
 
     private function requiredString(array $input, string $key, int $maxLength): string
@@ -659,18 +730,6 @@ final class SupplierService
         if ($unknown !== []) {
             throw new ApiException(422, 'Unknown field: ' . (string) reset($unknown));
         }
-    }
-
-    private function isDuplicateKey(PDOException $exception): bool
-    {
-        return ($exception->errorInfo[0] ?? null) === '23000'
-            && (int) ($exception->errorInfo[1] ?? 0) === 1062;
-    }
-
-    private function isForeignKeyViolation(PDOException $exception): bool
-    {
-        return ($exception->errorInfo[0] ?? null) === '23000'
-            && (int) ($exception->errorInfo[1] ?? 0) === 1451;
     }
 
     private function uuid(): string

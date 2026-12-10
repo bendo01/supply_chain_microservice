@@ -3,14 +3,6 @@ declare(strict_types=1);
 
 namespace Supplier;
 
-final class ApiException extends \RuntimeException
-{
-    public function __construct(public readonly int $status, string $message)
-    {
-        parent::__construct($message);
-    }
-}
-
 final class Http
 {
     public static function json(array $data, int $status = 200): never

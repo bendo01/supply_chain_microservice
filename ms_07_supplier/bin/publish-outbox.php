@@ -1,8 +1,7 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/../src/Config.php';
-require_once __DIR__ . '/../src/Database.php';
+require_once __DIR__ . '/../vendor/autoload.php';
 
 use Supplier\Config;
 use Supplier\Database;
@@ -24,7 +23,7 @@ $batchLimit = max(1, min(100, (int) (getenv('OUTBOX_BATCH_SIZE') ?: 20)));
 $leaseSeconds = max(60, min(3600, $batchLimit * 20));
 $db->beginTransaction();
 try {
-    $events = $db->query(
+    $events = $db->executeQuery(
         "SELECT id, event_type, payload, created_at
          FROM outbox_events
          WHERE status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP
@@ -32,25 +31,25 @@ try {
          ORDER BY created_at, id
          LIMIT {$batchLimit}
          FOR UPDATE SKIP LOCKED"
-    )->fetchAll();
+    )->fetchAllAssociative();
 
     if ($events !== []) {
         $ids = array_column($events, 'id');
         $placeholders = implode(', ', array_fill(0, count($ids), '?'));
-        $claim = $db->prepare(
+        $claim = $db->executeStatement(
             "UPDATE outbox_events
              SET locked_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL {$leaseSeconds} SECOND),
                  attempts = attempts + 1
-             WHERE id IN ({$placeholders}) AND status = 'PENDING'"
+             WHERE id IN ({$placeholders}) AND status = 'PENDING'",
+            $ids
         );
-        $claim->execute($ids);
-        if ($claim->rowCount() !== count($ids)) {
+        if ($claim !== count($ids)) {
             throw new RuntimeException('Unable to claim the complete outbox batch');
         }
     }
     $db->commit();
 } catch (Throwable $exception) {
-    if ($db->inTransaction()) {
+    if ($db->isTransactionActive()) {
         $db->rollBack();
     }
     throw $exception;
@@ -113,16 +112,16 @@ $db->beginTransaction();
 try {
     if ($successIds !== []) {
         $placeholders = implode(', ', array_fill(0, count($successIds), '?'));
-        $done = $db->prepare(
+        $db->executeStatement(
             "UPDATE outbox_events
              SET status = 'SENT', sent_at = CURRENT_TIMESTAMP, locked_until = ?, last_error = ?
-             WHERE id IN ({$placeholders}) AND status = 'PENDING'"
+             WHERE id IN ({$placeholders}) AND status = 'PENDING'",
+            array_merge([null, null], $successIds)
         );
-        $done->execute(array_merge([null, null], $successIds));
     }
 
     if ($failures !== []) {
-        $retry = $db->prepare(
+        $db->executeStatement(
             "UPDATE outbox_events AS outbox
              JOIN JSON_TABLE(
                  ?, '$[*]' COLUMNS (
@@ -136,16 +135,16 @@ try {
                      CURRENT_TIMESTAMP,
                      INTERVAL LEAST(300, POW(2, LEAST(outbox.attempts, 8))) SECOND
                  )
-             WHERE outbox.status = 'PENDING'"
+             WHERE outbox.status = 'PENDING'",
+            [
+                 json_encode($failures, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+                 null,
+            ]
         );
-        $retry->execute([
-            json_encode($failures, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
-            null,
-        ]);
     }
     $db->commit();
 } catch (Throwable $exception) {
-    if ($db->inTransaction()) {
+    if ($db->isTransactionActive()) {
         $db->rollBack();
     }
     throw $exception;

@@ -1,10 +1,7 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/src/Http.php';
-require_once __DIR__ . '/src/Config.php';
-require_once __DIR__ . '/src/Database.php';
-require_once __DIR__ . '/src/SupplierService.php';
+require_once __DIR__ . '/vendor/autoload.php';
 
 use Supplier\ApiException;
 use Supplier\Config;
@@ -27,11 +24,11 @@ try {
     $path = rtrim($path, '/') ?: '/';
     $body = in_array($method, ['POST', 'PUT', 'PATCH'], true) ? Http::jsonBody() : [];
 
-    $db = Database::connection();
-    $service = new SupplierService($db);
+    $entityManager = Database::entityManager();
+    $service = new SupplierService($entityManager);
 
     if ($method === 'GET' && $path === '/health') {
-        $db->query('SELECT 1');
+        $entityManager->getConnection()->executeQuery('SELECT 1');
         Http::json(['status' => 'ok']);
     }
 

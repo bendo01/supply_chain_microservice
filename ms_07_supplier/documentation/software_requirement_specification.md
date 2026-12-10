@@ -43,7 +43,8 @@ Mengelola **master supplier**, katalog produk & harga pemasok, dan siklus **purc
 7. Siapkan konfigurasi lokal melalui `php bin/generate-env.php`, inisialisasi database melalui `php bin/setup-database.php`, dan jalankan relay berkala melalui `bin/publish-outbox.ps1` pada Windows.
 
 ## 8. Implementasi PHP
-- Implementasi API berada di folder ini dan menggunakan PHP 8.1+, PDO MySQL, serta skema [database/schema.sql](../database/schema.sql).
+- Implementasi API berada di folder ini dan menggunakan PHP 8.1+, Doctrine ORM dengan driver PDO MySQL, serta skema [database/schema.sql](../database/schema.sql).
+- Relay outbox menggunakan Doctrine DBAL untuk penguncian baris dan retry.
 - Consumer menerima format `po.requested` dari warehouse, termasuk `product_id` dan `warehouse_id` pada setiap item; `product_id` dipetakan menjadi `commodity_id`.
 - `warehouse_id` disimpan pada item agar satu purchase request dapat memuat barang untuk beberapa warehouse. Kolom header `purchase_orders.warehouse_id` terisi jika seluruh item menuju warehouse yang sama.
 - Perubahan status dan event outbox disimpan dalam satu transaksi. Publisher dijalankan terjadwal dengan `php bin/publish-outbox.php`.

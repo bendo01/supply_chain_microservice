@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/../src/Http.php';
+require_once __DIR__ . '/../vendor/autoload.php';
 
 use Supplier\ApiException;
 use Supplier\Http;
