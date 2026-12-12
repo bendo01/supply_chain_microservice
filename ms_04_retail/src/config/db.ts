@@ -2,13 +2,14 @@ import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import fs from 'fs';
 import path from 'path';
 
-const databaseFile = path.resolve(
-  __dirname,
-  '..',
-  process.env.DB_PATH || 'database/retail.sqlite'
-);
+const configuredDatabasePath = process.env.DB_PATH || 'database/retail.sqlite';
+const databaseFile = configuredDatabasePath === ':memory:'
+  ? ':memory:'
+  : path.resolve(__dirname, '..', configuredDatabasePath);
 
-fs.mkdirSync(path.dirname(databaseFile), { recursive: true });
+if (databaseFile !== ':memory:') {
+  fs.mkdirSync(path.dirname(databaseFile), { recursive: true });
+}
 const database = new Database(databaseFile, { create: true });
 database.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
 

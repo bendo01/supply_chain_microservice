@@ -32,8 +32,11 @@ bun run start            # http://127.0.0.1:8083/api/health
 Untuk pengembangan dan pemeriksaan tipe TypeScript:
 ```bash
 bun run dev
+bun test
 bun run typecheck
 ```
+
+Pengujian alur penjualan memakai database SQLite in-memory dan tidak mengubah database aplikasi.
 
 Di Windows, `jalankan.bat` menjalankan langkah yang sama.
 
