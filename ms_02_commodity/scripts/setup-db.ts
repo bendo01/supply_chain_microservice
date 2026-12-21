@@ -15,7 +15,7 @@ async function main(): Promise<void> {
   }
   const isNew = !fs.existsSync(file);
 
-  const { raw } = await import("../config/database");
+  const { raw } = await import("../config/database.js");
   raw.exec(fs.readFileSync(path.join(root, "database/schema.sql"), "utf8"));
   if (isNew) {
     raw.exec(fs.readFileSync(path.join(root, "database/seed.sql"), "utf8"));

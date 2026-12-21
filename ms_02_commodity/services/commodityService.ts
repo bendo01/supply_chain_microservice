@@ -203,6 +203,11 @@ export async function updateCommodity(id: string, data: CommodityInput, user: Ch
 
         const oldData = oldResult.rows[0];
 
+        if (!oldData) {
+            await client.query("ROLLBACK");
+            return null;
+        }
+
         // Bandingkan harga lama dan baru
         const priceChanged =
             Number(oldData.cost_price) !== Number(data.cost_price) ||

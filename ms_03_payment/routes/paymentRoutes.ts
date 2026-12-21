@@ -14,5 +14,6 @@ router.post("/:id/fail", controller.fail);
 
 router.get("/:id", controller.getById);
 router.post("/:id/cash", controller.payCash);
+router.post("/qris/callback", controller.qrisCallback);
 
 export default router;

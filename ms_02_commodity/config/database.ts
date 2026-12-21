@@ -42,12 +42,15 @@ function run<T = Record<string, any>>(sql: string, params: unknown[] = []): Quer
 
     try {
         const statement = sqlite.prepare(text);
-        const args = Object.keys(values).length ? [values] : [];
+        const hasNamedParams = Object.keys(values).length > 0;
         if (statement.columns().length) {
-            const rows = (statement.all(...args) as Record<string, any>[]).map((row) => ({ ...row })) as T[];
-            return { rows, rowCount: rows.length };
+            const rows = (hasNamedParams
+                ? statement.all(values)
+                : statement.all()) as Record<string, any>[];
+            return { rows: rows.map((row) => ({ ...row })) as T[], rowCount: rows.length };
         }
-        return { rows: [], rowCount: Number(statement.run(...args).changes) };
+        const result = hasNamedParams ? statement.run(values) : statement.run();
+        return { rows: [], rowCount: Number(result.changes) };
     } catch (error: any) {
         // Report constraint failures with the PostgreSQL codes the controllers check.
         if (/UNIQUE constraint failed/.test(error?.message || "")) error.code = "23505";
