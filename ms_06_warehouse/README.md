@@ -1,18 +1,19 @@
 # Warehouse service (PHP)
 
-Warehouse inventory, retail restock fulfillment, supplier purchasing, and goods receipt API. A microservice without its own UI (the screens are in the gateway). Requires PHP 8.1+ with `pdo_sqlite`; the outbox publisher additionally requires cURL.
+Warehouse inventory, retail restock fulfillment, supplier purchasing, and goods receipt API. A microservice without its own UI (the screens are in the gateway). Requires PHP 8.1+ with `pdo_sqlite`; Doctrine ORM manages application entities and transactions. The outbox publisher additionally requires cURL.
 
 ## Setup
 
 ```
-cp .env.example .env          # set DB_PATH and long random role tokens
-pun composer run setup-db     # add "-- --fresh" to recreate the database
-pun composer run serve        # http://127.0.0.1:8085
+composer install
+copy .env.example .env        # set DB_PATH and long random role tokens (Windows)
+composer run setup-db         # add "-- --fresh" to recreate the database
+composer run serve            # http://127.0.0.1:8085
 ```
 
-On Windows without Pun, use `copy` instead of `cp` and `composer run` instead of `pun composer run`.
+On macOS/Linux, use `cp .env.example .env`. If Pun is installed, its `pun composer run ...` form also works; otherwise use Composer directly as above.
 
-The repository's `scripts/setup.sh` does the first two steps and generates the tokens.
+Set the role tokens in `.env` to long, random values before running the service.
 
 ## Endpoints
 
@@ -49,7 +50,7 @@ The event consumer accepts:
 {"event_id":"unique-upstream-event-id","event_type":"restock.requested","payload":{"restock_order_id":"retail-order-id","warehouse_id":"<warehouse-uuid>","retail_id":"retail-id","items":[{"product_id":"SKU-1","quantity":4}]}}
 ```
 
-Supported `event_type` values: `restock.requested`, `shipment.shipped`, `po.confirmed`, `po.shipped`, and `po.delivered`.
+Supported `event_type` values: `restock.requested`, `shipment.shipped`, `po.confirmed`, `po.shipped`, `po.delivered`, and `po.cancelled`. A PO may be cancelled only while its warehouse purchase request is still `REQUESTED`; cancellation is terminal.
 
 Restock orders reserve all requested lines atomically if available. Otherwise, they enter `WAITING_SUPPLIER` and emit `warehouse.stock.insufficient`. Supplier purchase-order status events correlate by `purchase_request_id` and/or `po_id`; goods can be received after `po.delivered` by posting `{"po_id":"<po-id>","items":[{"product_id":"SKU-1","quantity":10}]}` to `/goods-receipts`. Add `warehouse_id` to a receipt item if that product occurs in multiple warehouses on the PO. A receipt cannot exceed the remaining PO quantity. Receipt stock is posted and waiting restock orders are retried in the same transaction.
 
@@ -63,9 +64,16 @@ Outbox events are persisted in the same transaction as the state changes. Config
 
 Run `php bin/publish-outbox.php` periodically (for example, from Windows Task Scheduler or cron). The relay retries failed deliveries with exponential backoff; the gateway should deduplicate by `event_id` because HTTP delivery is at-least-once.
 
+For the local Warehouse-to-Supplier flow, configure `EVENT_PUBLISH_URL_PO_REQUESTED`
+as `http://127.0.0.1:8086/events` and set
+`EVENT_PUBLISH_TOKEN_PO_REQUESTED` to Supplier's `EVENT_CONSUMER_TOKEN`.
+`composer setup-db` applies the purchase-request status migration while
+preserving existing requests and their items.
+
 ## Notes
 
 - Every stock change and reservation/release writes a `stock_movements` audit row in the same database transaction.
 - `available` is calculated as `quantity - reserved`; the database also enforces `reserved <= quantity`.
 - The stock adjustment endpoint accepts `min_stock` to manage the threshold; threshold-only changes do not create stock movement records because on-hand and reserved stock do not change.
 - Configure TLS and restrict API access at the web server or gateway in production. Bearer secrets should be stored outside source control.
+- Doctrine attribute mappings are in `src/Entity`; the SQL schema and migrations remain the source of database structure.

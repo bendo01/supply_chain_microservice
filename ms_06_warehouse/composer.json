@@ -4,7 +4,14 @@
     "type": "project",
     "require": {
         "php": ">=8.1",
-        "ext-pdo_sqlite": "*"
+        "ext-pdo_sqlite": "*",
+        "doctrine/orm": "^3.3",
+        "symfony/cache": "^7.4"
+    },
+    "autoload": {
+        "psr-4": {
+            "Warehouse\\": "src/"
+        }
     },
     "suggest": {
         "ext-curl": "Needed by bin/publish-outbox.php"
@@ -15,6 +22,8 @@
             "@php -S 127.0.0.1:8085 index.php"
         ],
         "setup-db": "@php bin/setup-db.php",
+        "test:events": "@php tests/events.php",
+        "test:warehouse": "@php tests/warehouse.php",
         "publish-outbox": "@php bin/publish-outbox.php"
     }
 }

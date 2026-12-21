@@ -1,11 +1,10 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/vendor/autoload.php';
 require_once __DIR__ . '/src/Http.php';
 require_once __DIR__ . '/src/Config.php';
 require_once __DIR__ . '/src/Database.php';
-require_once __DIR__ . '/src/WarehouseService.php';
-require_once __DIR__ . '/src/EventService.php';
 
 use Warehouse\ApiException;
 use Warehouse\Config;
@@ -26,12 +25,12 @@ try {
     $path = preg_replace('#/index\.php(?=/|$)#', '', $path) ?: '/';
     $path = rtrim($path, '/') ?: '/';
     $body = in_array($method, ['POST', 'PUT', 'PATCH'], true) ? Http::jsonBody() : [];
-    $db = Database::connection();
-    $warehouse = new WarehouseService($db);
-    $events = new EventService($db);
+    $entityManager = Database::entityManager();
+    $warehouse = new WarehouseService($entityManager);
+    $events = new EventService($entityManager);
 
     if ($method === 'GET' && $path === '/health') {
-        $db->query('SELECT 1');
+        $entityManager->getConnection()->executeQuery('SELECT 1');
         Http::json(['status' => 'ok']);
     }
 
