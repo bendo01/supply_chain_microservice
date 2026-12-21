@@ -23,7 +23,7 @@ app.get("/", (_req, res) => {
 // Endpoint Payment
 app.use("/payments", paymentRoutes);
 
-const PORT = Number(process.env.PORT || 3002);
+const PORT = Number(process.env.PORT || 8082);
 const HOST = process.env.BIND_HOST;
 
 if (HOST) {
