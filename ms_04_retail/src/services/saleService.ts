@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import db from '../config/db';
-import { commodities, retailStocks, retails, saleItems, sales } from '../database/schema';
+import { commodities, retailStocks, retails, saleItems, sales, stockAuditLogs } from '../database/schema';
 import { httpError } from './stockService';
 
 interface SaleItemInput {
@@ -115,11 +115,27 @@ async function createSale(payload: SalePayload) {
           quantity: sql`${retailStocks.quantity} - ${item.qty}`,
           updatedAt: sql`CURRENT_TIMESTAMP`
         }).where(eq(retailStocks.id, item.stock.id)).run();
+        tx.insert(stockAuditLogs).values({
+          id: randomUUID(), retailId, commodityId: item.cid,
+          action: 'SALE_COMPLETED', referenceType: 'SALE', referenceId: id,
+          quantityChange: -item.qty, reservedChange: 0,
+          beforeQuantity: item.stock.quantity, beforeReserved: item.stock.reserved,
+          afterQuantity: item.stock.quantity - item.qty, afterReserved: item.stock.reserved,
+          actor: cashierName
+        }).run();
       } else {
         tx.update(retailStocks).set({
           reserved: sql`${retailStocks.reserved} + ${item.qty}`,
           updatedAt: sql`CURRENT_TIMESTAMP`
         }).where(eq(retailStocks.id, item.stock.id)).run();
+        tx.insert(stockAuditLogs).values({
+          id: randomUUID(), retailId, commodityId: item.cid,
+          action: 'SALE_RESERVED', referenceType: 'SALE', referenceId: id,
+          quantityChange: 0, reservedChange: item.qty,
+          beforeQuantity: item.stock.quantity, beforeReserved: item.stock.reserved,
+          afterQuantity: item.stock.quantity, afterReserved: item.stock.reserved + item.qty,
+          actor: cashierName
+        }).run();
       }
 
       tx.insert(saleItems).values({
@@ -256,6 +272,14 @@ async function markSalePaid(id: string) {
         reserved: sql`${retailStocks.reserved} - ${item.quantity}`,
         updatedAt: sql`CURRENT_TIMESTAMP`
       }).where(eq(retailStocks.id, stock.id)).run();
+      tx.insert(stockAuditLogs).values({
+        id: randomUUID(), retailId: sale.retailId, commodityId: item.commodityId,
+        action: 'SALE_PAID', referenceType: 'SALE', referenceId: id,
+        quantityChange: -item.quantity, reservedChange: -item.quantity,
+        beforeQuantity: stock.quantity, beforeReserved: stock.reserved,
+        afterQuantity: stock.quantity - item.quantity, afterReserved: stock.reserved - item.quantity,
+        actor: sale.cashierName
+      }).run();
     }
     tx.update(sales).set({
       status: 'COMPLETED',
@@ -293,6 +317,19 @@ async function cancelSale(id: string) {
           quantity: sql`${retailStocks.quantity} + ${item.quantity}`,
           updatedAt: sql`CURRENT_TIMESTAMP`
         }).where(eq(retailStocks.id, stock.id)).run();
+      tx.insert(stockAuditLogs).values(sale.status === 'PENDING' ? {
+        id: randomUUID(), retailId: sale.retailId, commodityId: item.commodityId,
+        action: 'SALE_CANCELLED', referenceType: 'SALE', referenceId: id,
+        quantityChange: 0, reservedChange: -item.quantity,
+        beforeQuantity: stock.quantity, beforeReserved: stock.reserved,
+        afterQuantity: stock.quantity, afterReserved: Math.max(0, stock.reserved - item.quantity)
+      } : {
+        id: randomUUID(), retailId: sale.retailId, commodityId: item.commodityId,
+        action: 'SALE_CANCELLED', referenceType: 'SALE', referenceId: id,
+        quantityChange: item.quantity, reservedChange: 0,
+        beforeQuantity: stock.quantity, beforeReserved: stock.reserved,
+        afterQuantity: stock.quantity + item.quantity, afterReserved: stock.reserved
+      }).run();
     }
     tx.update(sales).set({ status: 'CANCELLED' }).where(eq(sales.id, id)).run();
   });

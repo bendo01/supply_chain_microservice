@@ -114,6 +114,27 @@ export const retailStockRelations = relations(retailStocks, ({ one }) => ({
   commodity: one(commodities, { fields: [retailStocks.commodityId], references: [commodities.id] })
 }));
 
+export const stockAuditLogs = sqliteTable('stock_audit_logs', {
+  id: text('id').primaryKey(),
+  retailId: text('retail_id').notNull().references(() => retails.id),
+  commodityId: text('commodity_id').notNull().references(() => commodities.id),
+  action: text('action').notNull(),
+  referenceType: text('reference_type'),
+  referenceId: text('reference_id'),
+  quantityChange: integer('quantity_change').notNull(),
+  reservedChange: integer('reserved_change').notNull().default(0),
+  beforeQuantity: integer('before_quantity').notNull(),
+  beforeReserved: integer('before_reserved').notNull(),
+  afterQuantity: integer('after_quantity').notNull(),
+  afterReserved: integer('after_reserved').notNull(),
+  actor: text('actor'),
+  note: text('note'),
+  createdAt: text('created_at').notNull().default(sql`CURRENT_TIMESTAMP`)
+}, (table) => [
+  index('idx_stock_audit_retail_created').on(table.retailId, table.createdAt),
+  index('idx_stock_audit_reference').on(table.referenceType, table.referenceId)
+]);
+
 export const saleRelations = relations(sales, ({ one, many }) => ({
   retail: one(retails, { fields: [sales.retailId], references: [retails.id] }),
   items: many(saleItems)
