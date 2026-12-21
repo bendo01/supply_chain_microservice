@@ -115,6 +115,8 @@ expectApiStatus(
     409,
     'A second event for the same purchase request must conflict'
 );
+$entityManager = Database::entityManager();
+$service = new SupplierService($entityManager);
 $entityManager->persist(new Supplier('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'TEST-C', 'Supplier C', null, null));
 $entityManager->flush();
 expectApiStatus(
@@ -182,6 +184,11 @@ checkSame(
     'supplier-test-request-cancel',
     $cancelPayload['purchase_request_id'],
     'Cancellation event should identify its warehouse request'
+);
+checkSame(
+    'CANCELLED',
+    $cancelPayload['status'],
+    'Cancellation event should identify the terminal PO status'
 );
 
 foreach (['purchase_order_items', 'purchase_orders', 'supplier_products', 'suppliers', 'processed_events', 'outbox_events'] as $table) {

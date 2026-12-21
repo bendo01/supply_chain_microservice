@@ -27,7 +27,7 @@ final class Database
         $connection = DriverManager::getConnection(self::connectionParameters(), $configuration);
 
         try {
-            $connection->connect();
+            $connection->executeQuery('SELECT 1');
         } catch (\Throwable $exception) {
             throw new \RuntimeException('Unable to connect to the supplier database', 0, $exception);
         }
@@ -45,7 +45,11 @@ final class Database
         $parameters = self::connectionParameters();
         unset($parameters['dbname']);
         $connection = DriverManager::getConnection($parameters);
-        $connection->connect();
+        try {
+            $connection->executeQuery('SELECT 1');
+        } catch (\Throwable $exception) {
+            throw new \RuntimeException('Unable to connect to the MySQL server', 0, $exception);
+        }
         return $connection;
     }
 
