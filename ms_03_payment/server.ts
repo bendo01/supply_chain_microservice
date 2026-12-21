@@ -3,6 +3,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 
 import paymentRoutes from "./routes/paymentRoutes";
+import paymentService from "./services/paymentService";
 
 dotenv.config({ quiet: true });
 
@@ -34,3 +35,15 @@ if (HOST) {
         console.log(`Payment Server berjalan di http://localhost:${PORT}`);
     });
 }
+
+const outboxInterval = setInterval(() => {
+    void paymentService.publishOutboxEvents();
+}, 5000);
+
+const expirationIntervalMs = Number(process.env.QRIS_EXPIRATION_INTERVAL_MS || 30000);
+const expirationInterval = setInterval(() => {
+    void paymentService.expireAllQris();
+}, expirationIntervalMs);
+
+outboxInterval.unref?.();
+expirationInterval.unref?.();

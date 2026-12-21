@@ -26,7 +26,7 @@ export function authenticate(req: Request, res: Response, next: NextFunction) {
     const role = String(payload.role || "");
     req.user = {
       id: String(payload.sub || ""),
-      username: payload.username,
+      username: payload.username || "",
       // Token gateway tidak membawa nama; riwayat harga tetap butuh label.
       name: payload.name || payload.username || role,
       role

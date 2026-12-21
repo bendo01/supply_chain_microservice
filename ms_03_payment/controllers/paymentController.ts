@@ -19,9 +19,14 @@ export async function create(req: Request, res: Response) {
             });
         }
 
-        if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) {
+        const numericAmount = Number(amount);
+        if (
+            !Number.isFinite(numericAmount) ||
+            numericAmount <= 0 ||
+            Math.abs(numericAmount * 100 - Math.round(numericAmount * 100)) > 0.000001
+        ) {
             return res.status(400).json({
-                message: "Jumlah pembayaran harus lebih besar dari 0"
+                message: "Jumlah pembayaran harus positif dan maksimal dua angka desimal"
             });
         }
 
@@ -166,6 +171,21 @@ export async function fail(req: Request, res: Response) {
     }
 }
 
+// Callback pembayaran QRIS dari provider
+export async function qrisCallback(req: Request, res: Response) {
+    try {
+        const signature = String(req.headers["x-qris-signature"] || req.body?.signature || "");
+        const result = await paymentService.processQrisCallback(req.body, signature);
+        res.status(200).json({
+            message: result.duplicate ? "Callback sudah pernah diproses" : "Callback QRIS diproses",
+            data: result
+        });
+    } catch (error: any) {
+        const invalidSignature = /signature/i.test(error.message);
+        res.status(invalidSignature ? 401 : 400).json({ message: error.message });
+    }
+}
+
 // Memeriksa kedaluwarsa QRIS
 export async function expireQris(req: Request, res: Response) {
     try {
@@ -187,6 +207,7 @@ export default {
     payCash,
     createQris,
     simulateQris,
+    qrisCallback,
     fail,
     expireQris
 };

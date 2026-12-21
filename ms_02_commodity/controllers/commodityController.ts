@@ -50,8 +50,8 @@ export async function getAll(req: Request, res: Response) {
         const limit = Number(req.query.limit || 10);
 
         const result = await commodityService.getAllCommodities({
-            q: typeof q === "string" ? q : undefined,
-            category_id: typeof category_id === "string" ? category_id : undefined,
+            ...(typeof q === "string" ? { q } : {}),
+            ...(typeof category_id === "string" ? { category_id } : {}),
             page,
             limit
         });

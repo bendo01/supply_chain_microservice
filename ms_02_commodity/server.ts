@@ -7,6 +7,7 @@ import dotenv from "dotenv";
 import commodityRoutes from "./routes/commodityRoutes";
 import categoryRoutes from "./routes/categoryRoutes";
 import { authenticate, requireOwner } from "./middleware/auth";
+import { probeServices } from "./utils/serviceIntegration";
 
 dotenv.config({ quiet: true });
 
@@ -81,6 +82,32 @@ app.use(
 
         return requireOwner(req, res, next);
     },
+    categoryRoutes
+);
+
+// Integrasi lintas-microservice
+const integrationStatus = async (_req: express.Request, res: express.Response) => {
+    const services = await probeServices();
+    const reachable = services.filter((service) => service.reachable).length;
+    res.json({
+        message: "Status integrasi lintas-microservice",
+        data: { reachable, total: services.length, services }
+    });
+};
+
+app.get("/integrations/status", integrationStatus);
+app.get("/api/commodity/integrations/status", integrationStatus);
+
+// Alias gateway: gateway mengirim /api/commodity/* ke upstream.
+app.use("/api/commodity/commodities", apiLimiter, authenticate,
+    (req, res, next) => {
+        const butuhOwner = req.method !== "GET" || /\/price-histories\/?$/.test(req.path);
+        return butuhOwner ? requireOwner(req, res, next) : next();
+    },
+    commodityRoutes
+);
+app.use("/api/commodity/categories", apiLimiter, authenticate,
+    (req, res, next) => req.method === "GET" ? next() : requireOwner(req, res, next),
     categoryRoutes
 );
 

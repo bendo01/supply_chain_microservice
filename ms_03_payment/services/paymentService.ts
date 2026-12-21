@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import db from "../config/database";
 
 export interface CreatePaymentInput {
@@ -15,6 +16,44 @@ export interface PayCashInput {
 
 // Membuat transaksi pembayaran
 export async function createPayment(data: CreatePaymentInput) {
+    if (!Number.isFinite(data.amount) || data.amount <= 0) {
+        throw new Error("Jumlah pembayaran harus lebih besar dari 0");
+    }
+
+    if (Math.abs(data.amount * 100 - Math.round(data.amount * 100)) > 0.000001) {
+        throw new Error("Jumlah pembayaran maksimal memiliki dua angka desimal");
+    }
+
+    if (data.idempotency_key) {
+        const existing = await db.query(
+            `SELECT * FROM payments WHERE idempotency_key = $1`,
+            [data.idempotency_key]
+        );
+
+        const previous = existing.rows[0];
+        if (previous) {
+            const sameRequest =
+                previous.sale_id === data.sale_id &&
+                previous.retail_id === data.retail_id &&
+                previous.method === data.method &&
+                Number(previous.amount) === data.amount;
+
+            if (!sameRequest) {
+                throw new Error("Idempotency-Key sudah digunakan untuk permintaan pembayaran lain");
+            }
+
+            return { ...previous, idempotent_replay: true };
+        }
+    }
+
+    const existingSale = await db.query(
+        `SELECT * FROM payments WHERE sale_id = $1`,
+        [data.sale_id]
+    );
+    if (existingSale.rows[0]) {
+        return { ...existingSale.rows[0], idempotent_replay: true };
+    }
+
     const result = await db.query(
         `INSERT INTO payments
         (sale_id, retail_id, method, amount, idempotency_key)
@@ -29,7 +68,7 @@ export async function createPayment(data: CreatePaymentInput) {
         ]
     );
 
-    return result.rows[0];
+    return { ...result.rows[0], idempotent_replay: false };
 }
 
 // Mengambil semua transaksi
@@ -111,6 +150,14 @@ export async function payCash(paymentId: string, data: PayCashInput) {
              RETURNING *`,
             [paymentId]
         );
+
+        await appendOutbox(client, "payment", paymentId, "payment.paid", {
+            payment_id: paymentId,
+            sale_id: payment.sale_id,
+            retail_id: payment.retail_id,
+            method: "CASH",
+            amount: amount
+        });
 
         await client.query("COMMIT");
 
@@ -247,6 +294,13 @@ export async function simulateQris(paymentId: string) {
                 [paymentId]
             );
 
+            await appendOutbox(client, "payment", paymentId, "payment.failed", {
+                payment_id: paymentId,
+                sale_id: payment.sale_id,
+                retail_id: payment.retail_id,
+                reason: "QRIS_EXPIRED"
+            });
+
             await client.query("COMMIT");
 
             return {
@@ -269,6 +323,14 @@ export async function simulateQris(paymentId: string) {
              RETURNING *`,
             [paymentId]
         );
+
+        await appendOutbox(client, "payment", paymentId, "payment.paid", {
+            payment_id: paymentId,
+            sale_id: payment.sale_id,
+            retail_id: payment.retail_id,
+            method: "QRIS",
+            amount: Number(payment.amount)
+        });
 
         await client.query("COMMIT");
 
@@ -328,6 +390,13 @@ export async function failPayment(paymentId: string) {
                 [paymentId]
             );
         }
+
+        await appendOutbox(client, "payment", paymentId, "payment.failed", {
+            payment_id: paymentId,
+            sale_id: payment.sale_id,
+            retail_id: payment.retail_id,
+            reason: "PAYMENT_CANCELLED"
+        });
 
         await client.query("COMMIT");
 
@@ -418,6 +487,13 @@ export async function expireQris(paymentId: string) {
             [paymentId]
         );
 
+        await appendOutbox(client, "payment", paymentId, "payment.failed", {
+            payment_id: paymentId,
+            sale_id: payment.sale_id,
+            retail_id: payment.retail_id,
+            reason: "QRIS_EXPIRED"
+        });
+
         await client.query("COMMIT");
 
         return {
@@ -434,6 +510,171 @@ export async function expireQris(paymentId: string) {
     }
 }
 
+async function appendOutbox(client: any, aggregateType: string, aggregateId: string, eventType: string, payload: Record<string, unknown>) {
+    await client.query(
+        `INSERT INTO outbox_events
+         (aggregate_type, aggregate_id, event_type, payload)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (aggregate_id, event_type) DO NOTHING`,
+        [aggregateType, aggregateId, eventType, JSON.stringify(payload)]
+    );
+}
+
+function timingSafeSignature(actual: string, expected: string): boolean {
+    const actualBuffer = Buffer.from(actual);
+    const expectedBuffer = Buffer.from(expected);
+    return actualBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(actualBuffer, expectedBuffer);
+}
+
+function callbackSignature(payload: Record<string, unknown>): string {
+    const secret = process.env.QRIS_SECRET;
+    if (!secret) throw new Error("QRIS_SECRET belum dikonfigurasi");
+    return crypto.createHmac("sha256", secret).update(JSON.stringify(payload)).digest("hex");
+}
+
+export interface QrisCallbackInput {
+    provider_ref: string;
+    status: "PAID" | "FAILED";
+    amount?: number;
+}
+
+export async function processQrisCallback(payload: QrisCallbackInput, signature: string) {
+    if (!payload.provider_ref || !["PAID", "FAILED"].includes(payload.status)) {
+        throw new Error("Payload callback QRIS tidak valid");
+    }
+
+    const signedPayload: Record<string, unknown> = {
+        provider_ref: payload.provider_ref,
+        status: payload.status,
+        ...(payload.amount !== undefined ? { amount: payload.amount } : {})
+    };
+    const expectedSignature = callbackSignature(signedPayload);
+    if (!signature || !timingSafeSignature(signature.toLowerCase(), expectedSignature.toLowerCase())) {
+        throw new Error("Signature callback QRIS tidak valid");
+    }
+
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+        const qrisResult = await client.query(
+            `SELECT q.*, p.sale_id, p.retail_id, p.amount AS payment_amount
+             FROM qris_transactions q
+             JOIN payments p ON p.id = q.payment_id
+             WHERE q.provider_ref = $1
+             FOR UPDATE`,
+            [payload.provider_ref]
+        );
+        const qris = qrisResult.rows[0];
+        if (!qris) throw new Error("Transaksi QRIS tidak ditemukan");
+
+        if (payload.amount !== undefined && Number(payload.amount) !== Number(qris.payment_amount)) {
+            throw new Error("Nominal callback QRIS tidak sesuai");
+        }
+
+        if (qris.expired_at && new Date(qris.expired_at) < new Date()) {
+            await client.query(`UPDATE payments SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'`, [qris.payment_id]);
+            await client.query(`UPDATE qris_transactions SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'`, [qris.id]);
+            await appendOutbox(client, "payment", qris.payment_id, "payment.failed", {
+                payment_id: qris.payment_id, sale_id: qris.sale_id, retail_id: qris.retail_id, reason: "QRIS_EXPIRED"
+            });
+            await client.query("COMMIT");
+            return { duplicate: false, status: "EXPIRED", payment_id: qris.payment_id };
+        }
+
+        if (qris.status !== "PENDING") {
+            await client.query("COMMIT");
+            return { duplicate: true, status: qris.status, payment_id: qris.payment_id };
+        }
+
+        await client.query(
+            `INSERT INTO callback_events (provider_ref, status)
+             VALUES ($1, $2)
+             ON CONFLICT(provider_ref) DO NOTHING`,
+            [payload.provider_ref, payload.status]
+        );
+
+        const nextStatus = payload.status;
+        await client.query(
+            `UPDATE qris_transactions SET status = $1, callback_at = NOW() WHERE id = $2`,
+            [nextStatus, qris.id]
+        );
+        await client.query(
+            `UPDATE payments SET status = $1, paid_at = CASE WHEN $1 = 'PAID' THEN NOW() ELSE paid_at END
+             WHERE id = $2 AND status = 'PENDING'`,
+            [nextStatus, qris.payment_id]
+        );
+
+        if (nextStatus === "PAID") {
+            await appendOutbox(client, "payment", qris.payment_id, "payment.paid", {
+                payment_id: qris.payment_id, sale_id: qris.sale_id, retail_id: qris.retail_id,
+                method: "QRIS", amount: Number(qris.payment_amount)
+            });
+        } else {
+            await appendOutbox(client, "payment", qris.payment_id, "payment.failed", {
+                payment_id: qris.payment_id, sale_id: qris.sale_id, retail_id: qris.retail_id, reason: "QRIS_CALLBACK_FAILED"
+            });
+        }
+
+        await client.query("COMMIT");
+        return { duplicate: false, status: nextStatus, payment_id: qris.payment_id };
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+
+export async function expireAllQris() {
+    const result = await db.query(
+        `SELECT q.id, q.payment_id, p.sale_id, p.retail_id
+         FROM qris_transactions q
+         JOIN payments p ON p.id = q.payment_id
+         WHERE q.status = 'PENDING' AND q.expired_at <= NOW()`
+    );
+
+    let expiredCount = 0;
+    for (const qris of result.rows as any[]) {
+        const client = await db.connect();
+        try {
+            await client.query("BEGIN");
+            await client.query(`UPDATE qris_transactions SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'`, [qris.id]);
+            await client.query(`UPDATE payments SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'`, [qris.payment_id]);
+            await appendOutbox(client, "payment", qris.payment_id, "payment.failed", {
+                payment_id: qris.payment_id, sale_id: qris.sale_id, retail_id: qris.retail_id, reason: "QRIS_EXPIRED"
+            });
+            await client.query("COMMIT");
+            expiredCount++;
+        } catch {
+            await client.query("ROLLBACK");
+        } finally {
+            client.release();
+        }
+    }
+    return { expired: expiredCount };
+}
+
+export async function publishOutboxEvents(limit = 50) {
+    const result = await db.query(
+        `SELECT * FROM outbox_events WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT $1`,
+        [limit]
+    );
+    let published = 0;
+    for (const event of result.rows as any[]) {
+        console.log(`[event-publisher] ${event.event_type}`, event.payload);
+        await db.query(
+            `UPDATE outbox_events SET status = 'PUBLISHED', published_at = NOW() WHERE id = $1`,
+            [event.id]
+        );
+        published++;
+    }
+    return { published };
+}
+
+export function createQrisCallbackSignature(payload: Record<string, unknown>) {
+    return callbackSignature(payload);
+}
+
 export default {
     createPayment,
     getAllPayments,
@@ -442,5 +683,10 @@ export default {
     createQris,
     simulateQris,
     failPayment,
-    expireQris
+    expireQris,
+    appendOutbox,
+    processQrisCallback,
+    expireAllQris,
+    publishOutboxEvents,
+    createQrisCallbackSignature
 };

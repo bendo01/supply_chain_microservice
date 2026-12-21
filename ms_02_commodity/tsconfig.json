@@ -6,7 +6,6 @@
     "rootDir": ".",
     "outDir": "dist",
     "strict": true,
-    "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "noEmitOnError": true,
@@ -14,7 +13,7 @@
       "ES2022",
       "DOM"
     ],
-    "types": [],
+    "types": ["node"],
     "useUnknownInCatchVariables": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true
