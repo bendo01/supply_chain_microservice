@@ -23,6 +23,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "bin\publish-outbox.ps1"
 Configure the task to run from the project directory and enable task history or
 redirect output to a protected log location so failures are visible.
 
+To install the relay as a Windows Scheduled Task, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "bin\install-outbox-scheduler.ps1"
+```
+
+The task runs every minute by default. Use `-IntervalMinutes` to change the
+frequency, or `-Remove` to unregister it:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "bin\install-outbox-scheduler.ps1" -IntervalMinutes 5
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "bin\install-outbox-scheduler.ps1" -Remove
+```
+
 All API responses are JSON. Admin users have role `SUPPLIER_ADMIN`; their requests must be scoped with `X-Supplier-Id`. Events use a separate `EVENT_CONSUMER_TOKEN`.
 
 ## Production readiness

@@ -80,6 +80,10 @@ try {
                 $context['supplier_id']
             ), 201);
         }
+        Http::json([
+            'error' => 'Method not allowed',
+            'allowed' => ['GET', 'POST'],
+        ], 405);
     }
 
     if (preg_match('#^/supplier-products/([^/]+)$#', $path, $matches)) {
@@ -100,6 +104,10 @@ try {
             $service->deleteSupplierProduct($id, $context['role'], $context['supplier_id']);
             Http::json(['deleted' => true]);
         }
+        Http::json([
+            'error' => 'Method not allowed',
+            'allowed' => ['GET', 'PUT', 'PATCH', 'DELETE'],
+        ], 405);
     }
 
     if ($method === 'GET' && $path === '/purchase-orders') {
