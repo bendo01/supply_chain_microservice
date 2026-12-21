@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import db from '../config/db';
-import { commodities, retailStocks, retails } from '../database/schema';
+import { commodities, retailStocks, retails, stockAuditLogs } from '../database/schema';
 
 interface StockInput {
   retailId?: string;
@@ -66,6 +66,16 @@ async function upsertStock({ retailId, commodityId, quantity, minStock }: StockI
       ...(newMin == null ? {} : { minStock: newMin }),
       updatedAt: sql`CURRENT_TIMESTAMP`
     }).where(eq(retailStocks.id, existing.id)).run();
+    if (newQty !== existing.quantity) {
+      db.insert(stockAuditLogs).values({
+        id: randomUUID(), retailId, commodityId,
+        action: 'STOCK_ADJUSTED', referenceType: 'STOCK', referenceId: existing.id,
+        quantityChange: newQty - existing.quantity, reservedChange: 0,
+        beforeQuantity: existing.quantity, beforeReserved: existing.reserved,
+        afterQuantity: newQty, afterReserved: existing.reserved,
+        actor: 'MANUAL'
+      }).run();
+    }
     return { id: existing.id, retail_id: retailId, commodity_id: commodityId, quantity: newQty };
   }
 
@@ -82,6 +92,16 @@ async function upsertStock({ retailId, commodityId, quantity, minStock }: StockI
     reserved: 0,
     minStock: min
   }).run();
+  if (qty !== 0) {
+    db.insert(stockAuditLogs).values({
+      id: randomUUID(), retailId, commodityId,
+      action: 'STOCK_ADJUSTED', referenceType: 'STOCK', referenceId: id,
+      quantityChange: qty, reservedChange: 0,
+      beforeQuantity: 0, beforeReserved: 0,
+      afterQuantity: qty, afterReserved: 0,
+      actor: 'MANUAL'
+    }).run();
+  }
   return { id, retail_id: retailId, commodity_id: commodityId, quantity: qty, min_stock: min };
 }
 

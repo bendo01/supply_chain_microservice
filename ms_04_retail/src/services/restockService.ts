@@ -9,6 +9,7 @@ import {
   restockRequests
 } from '../database/schema';
 import { httpError } from './stockService';
+import { stockAuditLogs } from '../database/schema';
 
 interface RestockItemInput {
   commodity_id?: string;
@@ -188,6 +189,13 @@ async function updateRestockStatus(id: string, { status, note }: { status?: stri
             quantity: sql`${retailStocks.quantity} + ${item.quantity}`,
             updatedAt: sql`CURRENT_TIMESTAMP`
           }).where(eq(retailStocks.id, stock.id)).run();
+          tx.insert(stockAuditLogs).values({
+            id: randomUUID(), retailId: request.retailId, commodityId: item.commodityId,
+            action: 'RESTOCK_RECEIVED', referenceType: 'RESTOCK', referenceId: id,
+            quantityChange: item.quantity, reservedChange: 0,
+            beforeQuantity: stock.quantity, beforeReserved: stock.reserved,
+            afterQuantity: stock.quantity + item.quantity, afterReserved: stock.reserved
+          }).run();
         } else {
           tx.insert(retailStocks).values({
             id: randomUUID(),
@@ -196,6 +204,13 @@ async function updateRestockStatus(id: string, { status, note }: { status?: stri
             quantity: item.quantity,
             reserved: 0,
             minStock: 5
+          }).run();
+          tx.insert(stockAuditLogs).values({
+            id: randomUUID(), retailId: request.retailId, commodityId: item.commodityId,
+            action: 'RESTOCK_RECEIVED', referenceType: 'RESTOCK', referenceId: id,
+            quantityChange: item.quantity, reservedChange: 0,
+            beforeQuantity: 0, beforeReserved: 0,
+            afterQuantity: item.quantity, afterReserved: 0
           }).run();
         }
         tx.update(restockRequestItems).set({

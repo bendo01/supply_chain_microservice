@@ -80,3 +80,23 @@ CREATE TABLE IF NOT EXISTS restock_request_items (
   received_quantity INTEGER NOT NULL DEFAULT 0,
   CHECK (quantity > 0 AND received_quantity >= 0)
 );
+
+CREATE TABLE IF NOT EXISTS stock_audit_logs (
+  id VARCHAR(36) PRIMARY KEY,
+  retail_id VARCHAR(36) NOT NULL REFERENCES retails(id),
+  commodity_id VARCHAR(36) NOT NULL REFERENCES commodities(id),
+  action VARCHAR(50) NOT NULL,
+  reference_type VARCHAR(30),
+  reference_id VARCHAR(36),
+  quantity_change INTEGER NOT NULL,
+  reserved_change INTEGER NOT NULL DEFAULT 0,
+  before_quantity INTEGER NOT NULL,
+  before_reserved INTEGER NOT NULL,
+  after_quantity INTEGER NOT NULL,
+  after_reserved INTEGER NOT NULL,
+  actor VARCHAR(100),
+  note TEXT,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_stock_audit_retail_created ON stock_audit_logs (retail_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_stock_audit_reference ON stock_audit_logs (reference_type, reference_id);

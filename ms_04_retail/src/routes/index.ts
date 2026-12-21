@@ -5,6 +5,7 @@ import * as saleService from '../services/saleService';
 import * as restockService from '../services/restockService';
 import * as dashboardService from '../services/dashboardService';
 import { listStocks, upsertStock } from '../services/stockService';
+import { restockSchema, restockStatusSchema, saleSchema, stockSchema } from '../validation/schemas';
 
 const router = express.Router();
 
@@ -26,6 +27,17 @@ function escapeHtml(value: unknown): string {
     '"': '&quot;',
     "'": '&#39;'
   })[character] || character);
+}
+
+function parseBody<T>(schema: { safeParse: (value: unknown) => { success: true; data: T } | { success: false; error: { flatten: () => unknown } } }, body: unknown): T {
+  const result = schema.safeParse(body);
+  if (!result.success) {
+    throw Object.assign(new Error('Data request tidak valid'), {
+      status: 400,
+      details: result.error.flatten()
+    });
+  }
+  return result.data;
 }
 
 function formatReceiptCurrency(value: unknown): string {
@@ -82,7 +94,7 @@ router.get('/stocks', asyncHandler(async (req, res) => {
   res.json({ data });
 }));
 router.post('/stocks', asyncHandler(async (req, res) => {
-  const body = req.body || {};
+  const body = parseBody(stockSchema, req.body || {});
   const data = await upsertStock({
     retailId: body.retail_id || body.retailId,
     commodityId: body.commodity_id || body.commodityId,
@@ -94,7 +106,8 @@ router.post('/stocks', asyncHandler(async (req, res) => {
 
 // Sales / POS
 router.post('/sales', asyncHandler(async (req, res) => {
-  const result = await saleService.createSale(req.body || {});
+  const body = parseBody(saleSchema, req.body || {});
+  const result = await saleService.createSale(body);
   res.status(201).json({
     message: 'Transaksi berhasil diproses',
     data: result.sale,
@@ -206,7 +219,8 @@ router.post('/kasir-jual', asyncHandler(async (req, res) => {
 
 // Restock requests
 router.post('/restock-requests', asyncHandler(async (req, res) => {
-  const data = await restockService.createRestockRequest(req.body || {});
+  const body = parseBody(restockSchema, req.body || {});
+  const data = await restockService.createRestockRequest(body);
   res.status(201).json({ message: 'Permintaan restock berhasil dibuat', data });
 }));
 router.get('/restock-requests', asyncHandler(async (req, res) => {
@@ -222,7 +236,8 @@ router.get('/restock-requests/:id', asyncHandler(async (req, res) => {
   res.json({ data });
 }));
 router.post('/restock-requests/:id/status', asyncHandler(async (req, res) => {
-  const data = await restockService.updateRestockStatus(req.params.id, req.body || {});
+  const body = parseBody(restockStatusSchema, req.body || {});
+  const data = await restockService.updateRestockStatus(req.params.id, body);
   res.json({ message: 'Status permintaan restock diperbarui', data });
 }));
 router.post('/restock-requests/:id/confirm', asyncHandler(async (req, res) => {
