@@ -22,6 +22,8 @@ if (in_array('--fresh', $argv, true)) {
 $isNew = !is_file($path);
 $db = Database::connection();
 $db->exec((string) file_get_contents(__DIR__ . '/../database/schema.sql'));
+Database::migratePurchaseRequestCancellation($db);
+Database::migratePurchaseRequestReceipt($db);
 if ($isNew) {
     $db->exec((string) file_get_contents(__DIR__ . '/../database/seed.sql'));
 }

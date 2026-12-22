@@ -3,169 +3,186 @@ declare(strict_types=1);
 
 namespace Warehouse;
 
-use PDO;
-use PDOException;
+use DateTimeImmutable;
+use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\ORM\EntityManagerInterface;
 use Throwable;
+use Warehouse\Entity\GoodsReceipt;
+use Warehouse\Entity\GoodsReceiptItem;
+use Warehouse\Entity\OutboxEvent;
+use Warehouse\Entity\PurchaseRequest;
+use Warehouse\Entity\PurchaseRequestItem;
+use Warehouse\Entity\RestockOrder;
+use Warehouse\Entity\RestockOrderItem;
+use Warehouse\Entity\StockMovement;
+use Warehouse\Entity\Warehouse as WarehouseEntity;
+use Warehouse\Entity\WarehouseStock;
 
 final class WarehouseService
 {
-    public function __construct(private readonly PDO $db)
+    public function __construct(private readonly EntityManagerInterface $db)
     {
     }
 
     public function listWarehouses(): array
     {
-        return $this->db->query(
-            'SELECT id, code, name, address, is_active, created_at, updated_at
-             FROM warehouses ORDER BY name'
-        )->fetchAll();
+        $rows = $this->db->createQueryBuilder()
+            ->select(
+                'w.id AS id',
+                'w.code AS code',
+                'w.name AS name',
+                'w.address AS address',
+                'w.isActive AS is_active',
+                'w.createdAt AS created_at',
+                'w.updatedAt AS updated_at'
+            )
+            ->from(WarehouseEntity::class, 'w')
+            ->orderBy('w.name', 'ASC')
+            ->getQuery()
+            ->getArrayResult();
+        foreach ($rows as &$row) {
+            $row['is_active'] = (int) $row['is_active'];
+            $row['created_at'] = $this->dateValue($row['created_at']);
+            $row['updated_at'] = $this->dateValue($row['updated_at']);
+        }
+        return $rows;
     }
 
     public function getWarehouse(string $id): array
     {
-        $statement = $this->db->prepare(
-            'SELECT id, code, name, address, is_active, created_at, updated_at
-             FROM warehouses WHERE id = ?'
-        );
-        $statement->execute([$id]);
-        return $statement->fetch() ?: throw new ApiException(404, 'Warehouse not found');
+        $warehouse = $this->db->find(WarehouseEntity::class, $id);
+        if (!$warehouse instanceof WarehouseEntity) {
+            throw new ApiException(404, 'Warehouse not found');
+        }
+        return $this->warehouseArray($warehouse);
     }
 
     public function createWarehouse(array $input): array
     {
-        $name = $this->requiredString($input, 'name');
-        $code = $this->requiredString($input, 'code');
-        $address = $this->optionalString($input, 'address');
-        $id = $this->uuid();
+        $warehouse = new WarehouseEntity(
+            $this->uuid(),
+            $this->requiredString($input, 'code'),
+            $this->requiredString($input, 'name'),
+            $this->optionalString($input, 'address')
+        );
         try {
-            $statement = $this->db->prepare(
-                'INSERT INTO warehouses (id, code, name, address) VALUES (?, ?, ?, ?)'
-            );
-            $statement->execute([$id, $code, $name, $address]);
-        } catch (PDOException $exception) {
-            if ($this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'Warehouse code already exists');
-            }
-            throw $exception;
+            $this->transaction(function () use ($warehouse): void {
+                $this->db->persist($warehouse);
+            });
+        } catch (UniqueConstraintViolationException) {
+            throw new ApiException(409, 'Warehouse code already exists');
         }
-        return $this->getWarehouse($id);
+        return $this->getWarehouse($warehouse->id);
     }
 
     public function updateWarehouse(string $id, array $input): array
     {
-        $this->getWarehouse($id);
-        $fields = [];
-        $values = [];
+        $warehouse = $this->db->find(WarehouseEntity::class, $id);
+        if (!$warehouse instanceof WarehouseEntity) {
+            throw new ApiException(404, 'Warehouse not found');
+        }
+        $changed = false;
         foreach (['code', 'name', 'address', 'is_active'] as $field) {
-            if (!\array_key_exists($field, $input)) {
+            if (!array_key_exists($field, $input)) {
                 continue;
             }
+            $changed = true;
             if ($field === 'is_active') {
-                if (!\is_bool($input[$field])) {
+                if (!is_bool($input[$field])) {
                     throw new ApiException(422, 'is_active must be a boolean');
                 }
-                $fields[] = 'is_active = ?';
-                $values[] = $input[$field] ? 1 : 0;
+                $warehouse->isActive = $input[$field];
             } elseif ($field === 'address') {
-                $fields[] = 'address = ?';
-                $values[] = $this->optionalString($input, $field);
+                $warehouse->address = $this->optionalString($input, $field);
             } else {
-                $fields[] = "{$field} = ?";
-                $values[] = $this->requiredString($input, $field);
+                $warehouse->{$field} = $this->requiredString($input, $field);
             }
         }
-        if ($fields === []) {
+        if (!$changed) {
             throw new ApiException(422, 'At least one warehouse field must be provided');
         }
-        $values[] = $id;
+        $warehouse->updatedAt = new DateTimeImmutable();
         try {
-            $statement = $this->db->prepare('UPDATE warehouses SET ' . implode(', ', $fields) . ' WHERE id = ?');
-            $statement->execute($values);
-        } catch (PDOException $exception) {
-            if ($this->isDuplicateKey($exception)) {
-                throw new ApiException(409, 'Warehouse code already exists');
-            }
-            throw $exception;
+            $this->transaction(static function (): void {
+            });
+        } catch (UniqueConstraintViolationException) {
+            throw new ApiException(409, 'Warehouse code already exists');
         }
         return $this->getWarehouse($id);
     }
 
     public function deleteWarehouse(string $id): void
     {
-        $this->getWarehouse($id);
+        $warehouse = $this->db->find(WarehouseEntity::class, $id);
+        if (!$warehouse instanceof WarehouseEntity) {
+            throw new ApiException(404, 'Warehouse not found');
+        }
         try {
-            $statement = $this->db->prepare('DELETE FROM warehouses WHERE id = ?');
-            $statement->execute([$id]);
-        } catch (PDOException $exception) {
-            if ($this->isForeignKeyConstraintViolation($exception)) {
-                throw new ApiException(409, 'Warehouse is referenced by stock or order records');
-            }
-            throw $exception;
+            $this->transaction(function () use ($warehouse): void {
+                $this->db->remove($warehouse);
+            });
+        } catch (ForeignKeyConstraintViolationException) {
+            throw new ApiException(409, 'Warehouse is referenced by stock or order records');
         }
     }
 
     public function listStocks(array $filters): array
     {
-        $sql = 'SELECT s.warehouse_id, w.code AS warehouse_code, w.name AS warehouse_name,
-                       s.product_id, s.quantity, s.reserved, s.min_stock,
-                       (s.quantity - s.reserved) AS available, s.updated_at
-                FROM warehouse_stocks s JOIN warehouses w ON w.id = s.warehouse_id WHERE 1 = 1';
-        $values = [];
-        foreach (['warehouse_id', 'product_id'] as $field) {
-            if (isset($filters[$field]) && $filters[$field] !== '') {
-                $sql .= " AND s.{$field} = ?";
-                $values[] = $filters[$field];
-            }
+        $query = $this->db->createQueryBuilder()
+            ->select(
+                's.warehouseId AS warehouse_id',
+                'w.code AS warehouse_code',
+                'w.name AS warehouse_name',
+                's.productId AS product_id',
+                's.quantity AS quantity',
+                's.reserved AS reserved',
+                's.minStock AS min_stock',
+                '(s.quantity - s.reserved) AS available',
+                's.updatedAt AS updated_at'
+            )
+            ->from(WarehouseStock::class, 's')
+            ->join(WarehouseEntity::class, 'w', 'WITH', 'w.id = s.warehouseId')
+            ->orderBy('w.name', 'ASC')
+            ->addOrderBy('s.productId', 'ASC');
+        if (!empty($filters['warehouse_id'])) {
+            $query->andWhere('s.warehouseId = :warehouseId')->setParameter('warehouseId', $filters['warehouse_id']);
         }
-        $sql .= ' ORDER BY w.name, s.product_id';
-        $statement = $this->db->prepare($sql);
-        $statement->execute($values);
-        return $statement->fetchAll();
+        if (!empty($filters['product_id'])) {
+            $query->andWhere('s.productId = :productId')->setParameter('productId', $filters['product_id']);
+        }
+        $rows = $query->getQuery()->getArrayResult();
+        foreach ($rows as &$row) {
+            $row['updated_at'] = $this->dateValue($row['updated_at']);
+        }
+        return $rows;
     }
 
     public function adjustStock(array $input): array
     {
         $warehouseId = $this->requiredString($input, 'warehouse_id');
         $productId = $this->requiredString($input, 'product_id');
-        $delta = \array_key_exists('quantity_delta', $input) ? $this->integer($input, 'quantity_delta') : 0;
-        if ($delta === 0 && !\array_key_exists('min_stock', $input)) {
+        $delta = array_key_exists('quantity_delta', $input) ? $this->integer($input, 'quantity_delta') : 0;
+        if ($delta === 0 && !array_key_exists('min_stock', $input)) {
             throw new ApiException(422, 'Provide a non-zero quantity_delta or min_stock');
         }
         $reason = $delta !== 0 ? $this->requiredString($input, 'reason') : 'Minimum stock update';
-        $minStock = \array_key_exists('min_stock', $input) ? $this->integer($input, 'min_stock') : null;
+        $minStock = array_key_exists('min_stock', $input) ? $this->integer($input, 'min_stock') : null;
         if ($minStock !== null && $minStock < 0) {
             throw new ApiException(422, 'min_stock must be zero or greater');
         }
-        $this->db->beginTransaction();
-        try {
+
+        $result = [];
+        $this->transaction(function () use ($warehouseId, $productId, $delta, $reason, $minStock, &$result): void {
             $this->assertActiveWarehouse($warehouseId);
-            $insert = $this->db->prepare(
-                'INSERT INTO warehouse_stocks (warehouse_id, product_id, quantity, reserved, min_stock)
-                 VALUES (?, ?, 0, 0, 0) ON CONFLICT (warehouse_id, product_id) DO NOTHING'
-            );
-            $insert->execute([$warehouseId, $productId]);
-            $statement = $this->db->prepare(
-                'SELECT warehouse_id, product_id, quantity, reserved, min_stock, updated_at
-                 FROM warehouse_stocks WHERE warehouse_id = ? AND product_id = ?'
-            );
-            $statement->execute([$warehouseId, $productId]);
-            $stock = $statement->fetch();
-            if (!$stock) {
-                throw new ApiException(409, 'Stock row could not be initialized');
-            }
-            $newQuantity = (int) $stock['quantity'] + $delta;
-            if ($newQuantity < (int) $stock['reserved']) {
+            $stock = $this->stock($warehouseId, $productId);
+            $newQuantity = $stock->quantity + $delta;
+            if ($newQuantity < $stock->reserved) {
                 throw new ApiException(409, 'Adjustment would reduce quantity below the reserved amount');
             }
-            $update = $this->db->prepare(
-                'UPDATE warehouse_stocks SET quantity = ?, min_stock = ? WHERE warehouse_id = ? AND product_id = ?'
-            );
-            $update->execute([
-                $newQuantity,
-                $minStock ?? (int) $stock['min_stock'],
-                $warehouseId,
-                $productId,
-            ]);
+            $stock->quantity = $newQuantity;
+            $stock->minStock = $minStock ?? $stock->minStock;
+            $stock->updatedAt = new DateTimeImmutable();
             if ($delta !== 0) {
                 $this->movement(
                     $warehouseId,
@@ -174,167 +191,120 @@ final class WarehouseService
                     abs($delta),
                     'ADJUSTMENT',
                     $reason,
-                    (int) $stock['quantity'],
+                    $newQuantity - $delta,
                     $newQuantity,
-                    (int) $stock['reserved'],
-                    (int) $stock['reserved']
+                    $stock->reserved,
+                    $stock->reserved
                 );
             }
-            $result = $this->stockRow($warehouseId, $productId);
-            $this->db->commit();
-            return $result;
-        } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
-            throw $exception;
-        }
+            $result = $this->stockArray($stock);
+        });
+        return $result;
     }
 
     public function listMovements(array $filters): array
     {
-        $sql = 'SELECT id, warehouse_id, product_id, movement_type, quantity, reference_type,
-                       reference_id, quantity_before, quantity_after, reserved_before,
-                       reserved_after, created_at
-                FROM stock_movements WHERE 1 = 1';
-        $values = [];
-        foreach (['warehouse_id', 'product_id', 'movement_type', 'reference_id'] as $field) {
-            if (isset($filters[$field]) && $filters[$field] !== '') {
-                $sql .= " AND {$field} = ?";
-                $values[] = $filters[$field];
+        $query = $this->db->createQueryBuilder()
+            ->select(
+                'm.id AS id',
+                'm.warehouseId AS warehouse_id',
+                'm.productId AS product_id',
+                'm.movementType AS movement_type',
+                'm.quantity AS quantity',
+                'm.referenceType AS reference_type',
+                'm.referenceId AS reference_id',
+                'm.quantityBefore AS quantity_before',
+                'm.quantityAfter AS quantity_after',
+                'm.reservedBefore AS reserved_before',
+                'm.reservedAfter AS reserved_after',
+                'm.createdAt AS created_at'
+            )
+            ->from(StockMovement::class, 'm')
+            ->orderBy('m.createdAt', 'DESC')
+            ->addOrderBy('m.id', 'DESC')
+            ->setMaxResults(500);
+        $filterFields = [
+            'warehouse_id' => 'warehouseId',
+            'product_id' => 'productId',
+            'movement_type' => 'movementType',
+            'reference_id' => 'referenceId',
+        ];
+        foreach ($filterFields as $input => $field) {
+            if (!empty($filters[$input])) {
+                $parameter = 'filter_' . $input;
+                $query->andWhere("m.{$field} = :{$parameter}")->setParameter($parameter, $filters[$input]);
             }
         }
-        $sql .= ' ORDER BY created_at DESC, id DESC LIMIT 500';
-        $statement = $this->db->prepare($sql);
-        $statement->execute($values);
-        return $statement->fetchAll();
+        $rows = $query->getQuery()->getArrayResult();
+        foreach ($rows as &$row) {
+            $row['created_at'] = $this->dateValue($row['created_at']);
+        }
+        return $rows;
     }
 
     public function listRestockOrders(array $filters): array
     {
-        $sql = 'SELECT id, warehouse_id, retail_id, status, rejection_reason, created_at, updated_at
-                FROM warehouse_restock_orders WHERE 1 = 1';
-        $values = [];
+        $query = $this->db->createQueryBuilder()
+            ->select('o')
+            ->from(RestockOrder::class, 'o')
+            ->orderBy('o.createdAt', 'DESC')
+            ->setMaxResults(500);
         if (!empty($filters['status'])) {
-            $sql .= ' AND status = ?';
-            $values[] = $filters['status'];
+            $query->andWhere('o.status = :status')->setParameter('status', $filters['status']);
         }
         if (!empty($filters['warehouse_id'])) {
-            $sql .= ' AND warehouse_id = ?';
-            $values[] = $filters['warehouse_id'];
+            $query->andWhere('o.warehouseId = :warehouseId')
+                ->setParameter('warehouseId', $filters['warehouse_id']);
         }
-        $sql .= ' ORDER BY created_at DESC LIMIT 500';
-        $statement = $this->db->prepare($sql);
-        $statement->execute($values);
-        $orders = $statement->fetchAll();
-        if ($orders === []) {
-            return [];
+        $orders = $query->getQuery()->getResult();
+        $result = [];
+        foreach ($orders as $order) {
+            $result[] = $this->restockOrderArray($order);
         }
-        $ids = array_column($orders, 'id');
-        $placeholders = \implode(',', \array_fill(0, \count($ids), '?'));
-        $items = $this->db->prepare(
-            "SELECT restock_order_id, product_id, quantity
-             FROM warehouse_restock_order_items
-             WHERE restock_order_id IN ({$placeholders}) ORDER BY product_id"
-        );
-        $items->execute($ids);
-        $byOrder = [];
-        foreach ($items->fetchAll() as $item) {
-            $byOrder[$item['restock_order_id']][] = $item;
-        }
-        foreach ($orders as &$order) {
-            $order['items'] = $byOrder[$order['id']] ?? [];
-        }
-        return $orders;
+        return $result;
     }
 
     public function rejectRestockOrder(string $id, array $input): array
     {
         $reason = $this->optionalString($input, 'reason');
-        $this->db->beginTransaction();
-        try {
-            $statement = $this->db->prepare(
-                'SELECT id, warehouse_id, retail_id, status, rejection_reason, created_at, updated_at
-                 FROM warehouse_restock_orders WHERE id = ?'
-            );
-            $statement->execute([$id]);
-            $order = $statement->fetch() ?: throw new ApiException(404, 'Restock order not found');
-            if (!\in_array($order['status'], ['WAITING_SUPPLIER', 'RESERVED'], true)) {
+        $result = [];
+        $this->transaction(function () use ($id, $reason, &$result): void {
+            $order = $this->db->find(RestockOrder::class, $id);
+            if (!$order instanceof RestockOrder) {
+                throw new ApiException(404, 'Restock order not found');
+            }
+            if (!in_array($order->status, ['WAITING_SUPPLIER', 'RESERVED'], true)) {
                 throw new ApiException(409, 'Only waiting or reserved orders can be rejected');
             }
-            if ($order['status'] === 'RESERVED') {
-                $items = $this->restockItems($id);
-                $stockRows = $this->uniqueStockRows(array_map(
-                    static fn(array $item): array => [
-                        'warehouse_id' => $order['warehouse_id'],
-                        'product_id' => $item['product_id'],
-                    ],
-                    $items
-                ));
-                $this->insertStockRows($stockRows);
-
-                $productPlaceholders = \implode(',', \array_fill(0, \count($stockRows), '?'));
-                $stockStatement = $this->db->prepare(
-                    'SELECT warehouse_id, product_id, quantity, reserved, min_stock, updated_at
-                     FROM warehouse_stocks
-                     WHERE warehouse_id = ? AND product_id IN (' . $productPlaceholders . ')
-                     ORDER BY product_id'
-                );
-                $stockStatement->execute(array_merge(
-                    [$order['warehouse_id']],
-                    array_column($stockRows, 'product_id')
-                ));
-                $stocksByProduct = [];
-                foreach ($stockStatement->fetchAll() as $stock) {
-                    $stocksByProduct[$stock['product_id']] = $stock;
-                }
-
-                $reservedUpdates = [];
-                $movements = [];
-                foreach ($items as $item) {
-                    $stock = $stocksByProduct[$item['product_id']] ?? null;
-                    if (!$stock) {
-                        throw new ApiException(409, 'Stock row could not be initialized');
-                    }
-                    $reserved = (int) $stock['reserved'] - (int) $item['quantity'];
+            if ($order->status === 'RESERVED') {
+                foreach ($this->restockItems($id) as $item) {
+                    $stock = $this->stock($order->warehouseId, $item->productId);
+                    $reserved = $stock->reserved - $item->quantity;
                     if ($reserved < 0) {
                         throw new ApiException(409, 'Reserved stock is inconsistent for this order');
                     }
-                    $key = $this->stockKey($order['warehouse_id'], $item['product_id']);
-                    $reservedUpdates[$key] = [
-                        'warehouse_id' => $order['warehouse_id'],
-                        'product_id' => $item['product_id'],
-                        'reserved' => $reserved,
-                    ];
-                    $movements[] = [
-                        'warehouse_id' => $order['warehouse_id'],
-                        'product_id' => $item['product_id'],
-                        'movement_type' => 'RELEASE',
-                        'quantity' => (int) $item['quantity'],
-                        'reference_type' => 'RESTOCK_ORDER',
-                        'reference_id' => $id,
-                        'quantity_before' => (int) $stock['quantity'],
-                        'quantity_after' => (int) $stock['quantity'],
-                        'reserved_before' => (int) $stock['reserved'],
-                        'reserved_after' => $reserved,
-                    ];
+                    $this->movement(
+                        $order->warehouseId,
+                        $item->productId,
+                        'RELEASE',
+                        $item->quantity,
+                        'RESTOCK_ORDER',
+                        $id,
+                        $stock->quantity,
+                        $stock->quantity,
+                        $stock->reserved,
+                        $reserved
+                    );
+                    $stock->reserved = $reserved;
+                    $stock->updatedAt = new DateTimeImmutable();
                 }
-                $this->updateReservedStocks(array_values($reservedUpdates));
-                $this->insertMovements($movements);
             }
-            $statement = $this->db->prepare(
-                'UPDATE warehouse_restock_orders SET status = ?, rejection_reason = ? WHERE id = ?'
-            );
-            $statement->execute(['REJECTED', $reason, $id]);
-            $result = $this->restockOrder($id);
-            $this->db->commit();
-            return $result;
-        } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
-            throw $exception;
-        }
+            $order->status = 'REJECTED';
+            $order->rejectionReason = $reason;
+            $order->updatedAt = new DateTimeImmutable();
+            $result = $this->restockOrderArray($order);
+        });
+        return $result;
     }
 
     public function createPurchaseRequest(array $input): array
@@ -345,7 +315,7 @@ final class WarehouseService
         $purchaseItems = [];
         foreach ($items as $item) {
             $warehouseId = $item['warehouse_id'] ?? $defaultWarehouseId;
-            if (!\is_string($warehouseId) || $warehouseId === '') {
+            if (!is_string($warehouseId) || $warehouseId === '') {
                 throw new ApiException(422, 'Provide warehouse_id for the request or each item');
             }
             $purchaseItems[] = [
@@ -357,72 +327,43 @@ final class WarehouseService
         $id = $this->uuid();
         $this->transaction(function () use ($id, $supplierId, $purchaseItems): void {
             $this->assertActiveWarehouses(array_column($purchaseItems, 'warehouse_id'));
-            $statement = $this->db->prepare(
-                'INSERT INTO purchase_requests (id, supplier_id, status) VALUES (?, ?, ?)'
-            );
-            $statement->execute([$id, $supplierId, 'REQUESTED']);
-
-            $placeholders = [];
-            $parameters = [];
+            $request = new PurchaseRequest($id, $supplierId, 'REQUESTED');
+            $this->db->persist($request);
             foreach ($purchaseItems as $item) {
-                $placeholders[] = '(?, ?, ?, ?)';
-                $parameters[] = $id;
-                $parameters[] = $item['warehouse_id'];
-                $parameters[] = $item['product_id'];
-                $parameters[] = $item['quantity'];
+                $this->db->persist(new PurchaseRequestItem(
+                    $id,
+                    $item['warehouse_id'],
+                    $item['product_id'],
+                    $item['quantity']
+                ));
             }
-            $insert = $this->db->prepare(
-                'INSERT INTO purchase_request_items
-                 (purchase_request_id, warehouse_id, product_id, quantity)
-                 VALUES ' . implode(', ', $placeholders)
-            );
-            $insert->execute($parameters);
-
             $this->addOutbox('po.requested', [
                 'purchase_request_id' => $id,
                 'supplier_id' => $supplierId,
                 'items' => $purchaseItems,
             ]);
         });
-        return $this->purchaseRequest($id);
+        return $this->purchaseRequestArray($this->requiredPurchaseRequest($id));
     }
 
     public function listPurchaseRequests(array $filters): array
     {
-        $sql = 'SELECT id, po_id, supplier_id, status, created_at, updated_at
-                FROM purchase_requests WHERE 1 = 1';
-        $values = [];
+        $query = $this->db->createQueryBuilder()
+            ->select('p')
+            ->from(PurchaseRequest::class, 'p')
+            ->orderBy('p.createdAt', 'DESC')
+            ->setMaxResults(500);
         if (!empty($filters['status'])) {
-            $sql .= ' AND status = ?';
-            $values[] = $filters['status'];
+            $query->andWhere('p.status = :status')->setParameter('status', $filters['status']);
         }
         if (!empty($filters['supplier_id'])) {
-            $sql .= ' AND supplier_id = ?';
-            $values[] = $filters['supplier_id'];
+            $query->andWhere('p.supplierId = :supplierId')->setParameter('supplierId', $filters['supplier_id']);
         }
-        $sql .= ' ORDER BY created_at DESC LIMIT 500';
-        $statement = $this->db->prepare($sql);
-        $statement->execute($values);
-        $requests = $statement->fetchAll();
-        if ($requests === []) {
-            return [];
+        $result = [];
+        foreach ($query->getQuery()->getResult() as $request) {
+            $result[] = $this->purchaseRequestArray($request);
         }
-        $ids = array_column($requests, 'id');
-        $placeholders = \implode(',', \array_fill(0, \count($ids), '?'));
-        $items = $this->db->prepare(
-            "SELECT purchase_request_id, warehouse_id, product_id, quantity, received_quantity
-             FROM purchase_request_items
-             WHERE purchase_request_id IN ({$placeholders}) ORDER BY product_id"
-        );
-        $items->execute($ids);
-        $byRequest = [];
-        foreach ($items->fetchAll() as $item) {
-            $byRequest[$item['purchase_request_id']][] = $item;
-        }
-        foreach ($requests as &$request) {
-            $request['items'] = $byRequest[$request['id']] ?? [];
-        }
-        return $requests;
+        return $result;
     }
 
     public function receiveGoods(array $input): array
@@ -430,384 +371,340 @@ final class WarehouseService
         $poId = $this->requiredString($input, 'po_id');
         $items = $this->inputItems($input);
         $receiptId = $this->uuid();
-        $this->db->beginTransaction();
-        try {
-            $purchaseStatement = $this->db->prepare(
-                'SELECT id, po_id, supplier_id, status, created_at, updated_at
-                 FROM purchase_requests
-                 WHERE po_id = ? OR id = ?
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1'
-            );
-            $purchaseStatement->execute([$poId, $poId]);
-            $purchase = $purchaseStatement->fetch() ?: throw new ApiException(404, 'Purchase order not found');
-            if (!\in_array($purchase['status'], ['DELIVERED', 'PARTIALLY_RECEIVED'], true)) {
+        $result = [];
+        $this->transaction(function () use ($poId, $items, $receiptId, &$result): void {
+            $purchase = $this->purchaseByPoOrId($poId);
+            if (!in_array($purchase->status, ['DELIVERED', 'PARTIALLY_RECEIVED'], true)) {
                 throw new ApiException(409, 'Goods can only be received after the PO is delivered');
             }
-            $statement = $this->db->prepare(
-                'INSERT INTO goods_receipts (id, purchase_request_id) VALUES (?, ?)'
-            );
-            $statement->execute([$receiptId, $purchase['id']]);
+            $this->db->persist(new GoodsReceipt($receiptId, $purchase->id));
             $receiptLines = [];
-            $productIds = array_values(array_unique(array_column($items, 'product_id')));
-            $productPlaceholders = \implode(',', \array_fill(0, \count($productIds), '?'));
-            // The surrounding write transaction serializes receipts for its item rows.
-            $lineStatement = $this->db->prepare(
-                'SELECT purchase_request_id, warehouse_id, product_id, quantity, received_quantity
-                 FROM purchase_request_items
-                 WHERE purchase_request_id = ? AND product_id IN (' . $productPlaceholders . ')
-                 ORDER BY warehouse_id, product_id'
-            );
-            $lineStatement->execute(array_merge([$purchase['id']], $productIds));
-            $linesByProduct = [];
-            foreach ($lineStatement->fetchAll() as $line) {
-                $linesByProduct[$line['product_id']][] = $line;
-            }
-            $receiptLineKeys = [];
+            $seen = [];
             foreach ($items as $item) {
-                $lines = $linesByProduct[$item['product_id']] ?? [];
+                $lines = $this->db->getRepository(PurchaseRequestItem::class)->findBy([
+                    'purchaseRequestId' => $purchase->id,
+                    'productId' => $item['product_id'],
+                ]);
                 if (isset($item['warehouse_id'])) {
                     $lines = array_values(array_filter(
                         $lines,
-                        static fn(array $line): bool => $line['warehouse_id'] === $item['warehouse_id']
+                        static fn(PurchaseRequestItem $line): bool => $line->warehouseId === $item['warehouse_id']
                     ));
                 }
-                if (\count($lines) !== 1) {
+                if (count($lines) !== 1) {
                     throw new ApiException(422, 'Receipt item must match exactly one PO line; include warehouse_id if needed');
                 }
                 $line = $lines[0];
-                $lineKey = $this->stockKey($line['warehouse_id'], $line['product_id']);
-                if (isset($receiptLineKeys[$lineKey])) {
+                $key = $this->stockKey($line->warehouseId, $line->productId);
+                if (isset($seen[$key])) {
                     throw new ApiException(422, 'Duplicate product/warehouse receipt items are not allowed');
                 }
-                $receiptLineKeys[$lineKey] = true;
-                $qty = $item['quantity'];
-                if ((int) $line['received_quantity'] + $qty > (int) $line['quantity']) {
+                $seen[$key] = true;
+                if ($line->receivedQuantity + $item['quantity'] > $line->quantity) {
                     throw new ApiException(409, 'Receipt quantity exceeds the outstanding PO quantity');
                 }
-                $receiptLines[] = ['line' => $line, 'quantity' => $qty];
-            }
-            $stockRows = $this->uniqueStockRows(array_map(
-                static fn(array $receiptLine): array => [
-                    'warehouse_id' => $receiptLine['line']['warehouse_id'],
-                    'product_id' => $receiptLine['line']['product_id'],
-                ],
-                $receiptLines
-            ));
-            $this->insertStockRows($stockRows);
-            $stockConditions = [];
-            $stockParameters = [];
-            foreach ($stockRows as $stockRow) {
-                $stockConditions[] = '(warehouse_id = ? AND product_id = ?)';
-                $stockParameters[] = $stockRow['warehouse_id'];
-                $stockParameters[] = $stockRow['product_id'];
-            }
-            $stockStatement = $this->db->prepare(
-                'SELECT warehouse_id, product_id, quantity, reserved, min_stock, updated_at
-                 FROM warehouse_stocks WHERE ' . implode(' OR ', $stockConditions) . '
-                 ORDER BY warehouse_id, product_id'
-            );
-            $stockStatement->execute($stockParameters);
-            $stocksByKey = [];
-            foreach ($stockStatement->fetchAll() as $stock) {
-                $stocksByKey[$this->stockKey($stock['warehouse_id'], $stock['product_id'])] = $stock;
+                $receiptLines[] = [$line, $item['quantity']];
             }
 
-            $stockUpdates = [];
-            $receivedUpdates = [];
-            $receiptItems = [];
-            $movements = [];
-            foreach ($receiptLines as $receiptLine) {
-                $line = $receiptLine['line'];
-                $qty = $receiptLine['quantity'];
-                $stock = $stocksByKey[$this->stockKey($line['warehouse_id'], $line['product_id'])] ?? null;
-                if (!$stock) {
-                    throw new ApiException(409, 'Stock row could not be initialized');
-                }
-                $newQuantity = (int) $stock['quantity'] + $qty;
-                $stockUpdates[] = [
-                    'warehouse_id' => $line['warehouse_id'],
-                    'product_id' => $line['product_id'],
-                    'quantity' => $newQuantity,
-                ];
-                $receivedUpdates[] = [
-                    'warehouse_id' => $line['warehouse_id'],
-                    'product_id' => $line['product_id'],
-                    'quantity' => $qty,
-                ];
-                $receiptItems[] = [
-                    'warehouse_id' => $line['warehouse_id'],
-                    'product_id' => $line['product_id'],
-                    'quantity' => $qty,
-                ];
-                $movements[] = [
-                    'warehouse_id' => $line['warehouse_id'],
-                    'product_id' => $line['product_id'],
-                    'movement_type' => 'IN',
-                    'quantity' => $qty,
-                    'reference_type' => 'GOODS_RECEIPT',
-                    'reference_id' => $receiptId,
-                    'quantity_before' => (int) $stock['quantity'],
-                    'quantity_after' => $newQuantity,
-                    'reserved_before' => (int) $stock['reserved'],
-                    'reserved_after' => (int) $stock['reserved'],
-                ];
+            foreach ($receiptLines as [$line, $quantity]) {
+                $stock = $this->stock($line->warehouseId, $line->productId);
+                $newQuantity = $stock->quantity + $quantity;
+                $this->db->persist(new GoodsReceiptItem(
+                    $receiptId,
+                    $line->warehouseId,
+                    $line->productId,
+                    $quantity
+                ));
+                $this->movement(
+                    $line->warehouseId,
+                    $line->productId,
+                    'IN',
+                    $quantity,
+                    'GOODS_RECEIPT',
+                    $receiptId,
+                    $stock->quantity,
+                    $newQuantity,
+                    $stock->reserved,
+                    $stock->reserved
+                );
+                $stock->quantity = $newQuantity;
+                $stock->updatedAt = new DateTimeImmutable();
+                $line->receivedQuantity += $quantity;
             }
-            $this->insertReceiptItems($receiptId, $receiptItems);
-            $this->updateReceivedStock($stockUpdates);
-            $this->updateReceivedQuantities($purchase['id'], $receivedUpdates);
-            $this->insertMovements($movements);
-            $remaining = $this->db->prepare(
-                'SELECT COUNT(*) FROM purchase_request_items
-                 WHERE purchase_request_id = ? AND received_quantity < quantity'
-            );
-            $remaining->execute([$purchase['id']]);
-            $status = (int) $remaining->fetchColumn() === 0 ? 'RECEIVED' : 'PARTIALLY_RECEIVED';
-            $this->db->prepare('UPDATE purchase_requests SET status = ? WHERE id = ?')
-                ->execute([$status, $purchase['id']]);
+            $purchaseItems = $this->db->getRepository(PurchaseRequestItem::class)->findBy([
+                'purchaseRequestId' => $purchase->id,
+            ]);
+            $hasOutstandingItems = array_filter(
+                $purchaseItems,
+                static fn(PurchaseRequestItem $item): bool => $item->receivedQuantity < $item->quantity
+            ) !== [];
+            $purchase->status = $hasOutstandingItems ? 'PARTIALLY_RECEIVED' : 'RECEIVED';
+            $purchase->updatedAt = new DateTimeImmutable();
             $this->processWaitingOrders();
-            $result = $this->goodsReceipt($receiptId);
-            $this->db->commit();
-            return $result;
-        } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
-            throw $exception;
-        }
-    }
-
-    private function insertReceiptItems(string $receiptId, array $items): void
-    {
-        if ($items === []) {
-            return;
-        }
-
-        $placeholders = [];
-        $parameters = [];
-        foreach ($items as $item) {
-            $placeholders[] = '(?, ?, ?, ?)';
-            $parameters[] = $receiptId;
-            $parameters[] = $item['warehouse_id'];
-            $parameters[] = $item['product_id'];
-            $parameters[] = $item['quantity'];
-        }
-
-        $statement = $this->db->prepare(
-            'INSERT INTO goods_receipt_items
-             (goods_receipt_id, warehouse_id, product_id, quantity)
-             VALUES ' . implode(', ', $placeholders)
-        );
-        $statement->execute($parameters);
-    }
-
-    private function updateReceivedStock(array $updates): void
-    {
-        if ($updates === []) {
-            return;
-        }
-
-        $quantityCases = [];
-        $keyConditions = [];
-        $parameters = [];
-
-        foreach ($updates as $update) {
-            $quantityCases[] = 'WHEN warehouse_id = ? AND product_id = ? THEN ?';
-            $parameters[] = $update['warehouse_id'];
-            $parameters[] = $update['product_id'];
-            $parameters[] = $update['quantity'];
-
-            $keyConditions[] = '(warehouse_id = ? AND product_id = ?)';
-            $parameters[] = $update['warehouse_id'];
-            $parameters[] = $update['product_id'];
-        }
-
-        $statement = $this->db->prepare(
-            'UPDATE warehouse_stocks
-             SET quantity = CASE ' . implode(' ', $quantityCases) . ' ELSE quantity END
-             WHERE ' . implode(' OR ', $keyConditions)
-        );
-        $statement->execute($parameters);
-    }
-
-    private function updateReceivedQuantities(string $purchaseRequestId, array $updates): void
-    {
-        if ($updates === []) {
-            return;
-        }
-
-        $quantityCases = [];
-        $keyConditions = [];
-        $caseParameters = [];
-        $keyParameters = [];
-
-        foreach ($updates as $update) {
-            $quantityCases[] = 'WHEN warehouse_id = ? AND product_id = ? THEN received_quantity + ?';
-            $caseParameters[] = $update['warehouse_id'];
-            $caseParameters[] = $update['product_id'];
-            $caseParameters[] = $update['quantity'];
-
-            $keyConditions[] = '(warehouse_id = ? AND product_id = ?)';
-            $keyParameters[] = $update['warehouse_id'];
-            $keyParameters[] = $update['product_id'];
-        }
-
-        $parameters = array_merge($caseParameters, [$purchaseRequestId], $keyParameters);
-        $statement = $this->db->prepare(
-            'UPDATE purchase_request_items
-             SET received_quantity = CASE ' . implode(' ', $quantityCases) . ' ELSE received_quantity END
-             WHERE purchase_request_id = ? AND (' . implode(' OR ', $keyConditions) . ')'
-        );
-        $statement->execute($parameters);
+            $result = $this->goodsReceiptArray($receiptId);
+        });
+        return $result;
     }
 
     private function processWaitingOrders(): void
     {
-        $ownsTransaction = !$this->db->inTransaction();
-        if ($ownsTransaction) {
-            $this->db->beginTransaction();
-        }
-
-        try {
-            $orders = $this->db->query(
-                "SELECT id, warehouse_id, retail_id FROM warehouse_restock_orders
-                 WHERE status = 'WAITING_SUPPLIER' ORDER BY created_at, id"
-            )->fetchAll();
-            $itemsByOrder = [];
-            $stockRows = [];
-            if ($orders !== []) {
-                $orderIds = array_column($orders, 'id');
-                $placeholders = \implode(',', \array_fill(0, \count($orderIds), '?'));
-                $itemsStatement = $this->db->prepare(
-                    "SELECT restock_order_id, product_id, quantity
-                     FROM warehouse_restock_order_items
-                     WHERE restock_order_id IN ({$placeholders})
-                     ORDER BY restock_order_id, product_id"
+        $orders = $this->db->getRepository(RestockOrder::class)->findBy(
+            ['status' => 'WAITING_SUPPLIER'],
+            ['createdAt' => 'ASC', 'id' => 'ASC']
+        );
+        foreach ($orders as $order) {
+            $items = $this->restockItems($order->id);
+            $stocks = [];
+            $available = true;
+            foreach ($items as $item) {
+                $stock = $this->stock($order->warehouseId, $item->productId);
+                $stocks[] = [$item, $stock];
+                if ($stock->quantity - $stock->reserved < $item->quantity) {
+                    $available = false;
+                }
+            }
+            if (!$available) {
+                continue;
+            }
+            $eventItems = [];
+            foreach ($stocks as [$item, $stock]) {
+                $reserved = $stock->reserved + $item->quantity;
+                $this->movement(
+                    $order->warehouseId,
+                    $item->productId,
+                    'RESERVE',
+                    $item->quantity,
+                    'RESTOCK_ORDER',
+                    $order->id,
+                    $stock->quantity,
+                    $stock->quantity,
+                    $stock->reserved,
+                    $reserved
                 );
-                $itemsStatement->execute($orderIds);
-                $warehouseByOrder = array_column($orders, 'warehouse_id', 'id');
-                foreach ($itemsStatement->fetchAll() as $item) {
-                    $itemsByOrder[$item['restock_order_id']][] = $item;
-                    $stockRows[] = [
-                        'warehouse_id' => $warehouseByOrder[$item['restock_order_id']],
-                        'product_id' => $item['product_id'],
-                    ];
-                }
+                $stock->reserved = $reserved;
+                $stock->updatedAt = new DateTimeImmutable();
+                $eventItems[] = ['product_id' => $item->productId, 'quantity' => $item->quantity];
             }
-            $stockRows = $this->uniqueStockRows($stockRows);
-            $this->insertStockRows($stockRows);
-
-            $stockConditions = [];
-            $stockParameters = [];
-            foreach ($stockRows as $stockRow) {
-                $stockConditions[] = '(warehouse_id = ? AND product_id = ?)';
-                $stockParameters[] = $stockRow['warehouse_id'];
-                $stockParameters[] = $stockRow['product_id'];
-            }
-            $stocksByKey = [];
-            if ($stockConditions !== []) {
-                $stockStatement = $this->db->prepare(
-                    'SELECT warehouse_id, product_id, quantity, reserved, min_stock, updated_at
-                     FROM warehouse_stocks WHERE ' . implode(' OR ', $stockConditions) . '
-                     ORDER BY warehouse_id, product_id'
-                );
-                $stockStatement->execute($stockParameters);
-                foreach ($stockStatement->fetchAll() as $stock) {
-                    $stocksByKey[$this->stockKey($stock['warehouse_id'], $stock['product_id'])] = $stock;
-                }
-            }
-
-            $reservedOrderIds = [];
-            $reservedUpdates = [];
-            $movements = [];
-            $outboxEvents = [];
-            foreach ($orders as $order) {
-                $items = $itemsByOrder[$order['id']] ?? [];
-                $available = true;
-                foreach ($items as $item) {
-                    $stock = $stocksByKey[$this->stockKey($order['warehouse_id'], $item['product_id'])] ?? null;
-                    if (!$stock) {
-                        throw new ApiException(409, 'Stock row could not be initialized');
-                    }
-                    if ((int) $stock['quantity'] - (int) $stock['reserved'] < (int) $item['quantity']) {
-                        $available = false;
-                    }
-                }
-                if (!$available) {
-                    continue;
-                }
-                foreach ($items as $item) {
-                    $key = $this->stockKey($order['warehouse_id'], $item['product_id']);
-                    $stock = $stocksByKey[$key];
-                    $reserved = (int) $stock['reserved'] + (int) $item['quantity'];
-                    $reservedUpdates[$key] = [
-                        'warehouse_id' => $order['warehouse_id'],
-                        'product_id' => $item['product_id'],
-                        'reserved' => $reserved,
-                    ];
-                    $movements[] = [
-                        'warehouse_id' => $order['warehouse_id'],
-                        'product_id' => $item['product_id'],
-                        'movement_type' => 'RESERVE',
-                        'quantity' => (int) $item['quantity'],
-                        'reference_type' => 'RESTOCK_ORDER',
-                        'reference_id' => $order['id'],
-                        'quantity_before' => (int) $stock['quantity'],
-                        'quantity_after' => (int) $stock['quantity'],
-                        'reserved_before' => (int) $stock['reserved'],
-                        'reserved_after' => $reserved,
-                    ];
-                    $stocksByKey[$key]['reserved'] = $reserved;
-                }
-                $reservedOrderIds[] = $order['id'];
-                $outboxEvents[] = [
-                    'event_type' => 'shipment.requested',
-                    'payload' => [
-                        'restock_order_id' => $order['id'],
-                        'warehouse_id' => $order['warehouse_id'],
-                        'retail_id' => $order['retail_id'],
-                        'items' => array_map(
-                            static fn(array $item): array => [
-                                'product_id' => $item['product_id'],
-                                'quantity' => (int) $item['quantity'],
-                            ],
-                            $items
-                        ),
-                    ],
-                ];
-            }
-            $this->updateReservedStocks(array_values($reservedUpdates));
-            $this->insertMovements($movements);
-            $this->insertOutboxEvents($outboxEvents);
-
-            if ($reservedOrderIds !== []) {
-                $placeholders = \implode(',', \array_fill(0, \count($reservedOrderIds), '?'));
-                $this->db->prepare(
-                    "UPDATE warehouse_restock_orders SET status = 'RESERVED'
-                     WHERE status = 'WAITING_SUPPLIER' AND id IN ({$placeholders})"
-                )->execute($reservedOrderIds);
-            }
-
-            if ($ownsTransaction) {
-                $this->db->commit();
-            }
-        } catch (Throwable $exception) {
-            if ($ownsTransaction && $this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
-            throw $exception;
+            $order->status = 'RESERVED';
+            $order->updatedAt = new DateTimeImmutable();
+            $this->addOutbox('shipment.requested', [
+                'restock_order_id' => $order->id,
+                'warehouse_id' => $order->warehouseId,
+                'retail_id' => $order->retailId,
+                'items' => $eventItems,
+            ]);
         }
+    }
+
+    private function stock(string $warehouseId, string $productId): WarehouseStock
+    {
+        $stock = $this->db->find(WarehouseStock::class, [
+            'warehouseId' => $warehouseId,
+            'productId' => $productId,
+        ]);
+        if (!$stock instanceof WarehouseStock) {
+            $stock = new WarehouseStock($warehouseId, $productId);
+            $this->db->persist($stock);
+        }
+        return $stock;
+    }
+
+    private function movement(
+        string $warehouseId,
+        string $productId,
+        string $type,
+        int $quantity,
+        string $referenceType,
+        string $referenceId,
+        int $quantityBefore,
+        int $quantityAfter,
+        int $reservedBefore,
+        int $reservedAfter
+    ): void {
+        $this->db->persist(new StockMovement(
+            $this->uuid(),
+            $warehouseId,
+            $productId,
+            $type,
+            $quantity,
+            $referenceType,
+            $referenceId,
+            $quantityBefore,
+            $quantityAfter,
+            $reservedBefore,
+            $reservedAfter
+        ));
+    }
+
+    private function addOutbox(string $eventType, array $payload): void
+    {
+        $this->db->persist(new OutboxEvent($this->uuid(), $eventType, $payload));
+    }
+
+    private function assertActiveWarehouse(string $id): void
+    {
+        $warehouse = $this->db->find(WarehouseEntity::class, $id);
+        if (!$warehouse instanceof WarehouseEntity) {
+            throw new ApiException(404, 'Warehouse not found');
+        }
+        if (!$warehouse->isActive) {
+            throw new ApiException(409, 'Warehouse is inactive');
+        }
+    }
+
+    private function assertActiveWarehouses(array $ids): void
+    {
+        foreach (array_unique($ids) as $id) {
+            $this->assertActiveWarehouse($id);
+        }
+    }
+
+    private function restockItems(string $id): array
+    {
+        return $this->db->getRepository(RestockOrderItem::class)->findBy(
+            ['restockOrderId' => $id],
+            ['productId' => 'ASC']
+        );
+    }
+
+    private function restockOrderArray(RestockOrder $order): array
+    {
+        $items = array_map(
+            static fn(RestockOrderItem $item): array => [
+                'restock_order_id' => $item->restockOrderId,
+                'product_id' => $item->productId,
+                'quantity' => $item->quantity,
+            ],
+            $this->restockItems($order->id)
+        );
+        return [
+            'id' => $order->id,
+            'warehouse_id' => $order->warehouseId,
+            'retail_id' => $order->retailId,
+            'status' => $order->status,
+            'rejection_reason' => $order->rejectionReason,
+            'created_at' => $this->date($order->createdAt),
+            'updated_at' => $this->date($order->updatedAt),
+            'items' => $items,
+        ];
+    }
+
+    private function requiredPurchaseRequest(string $id): PurchaseRequest
+    {
+        $request = $this->db->find(PurchaseRequest::class, $id);
+        if (!$request instanceof PurchaseRequest) {
+            throw new ApiException(404, 'Purchase request not found');
+        }
+        return $request;
+    }
+
+    private function purchaseByPoOrId(string $poId): PurchaseRequest
+    {
+        $request = $this->db->createQueryBuilder()
+            ->select('p')
+            ->from(PurchaseRequest::class, 'p')
+            ->where('p.poId = :poId OR p.id = :requestId')
+            ->setParameter('poId', $poId)
+            ->setParameter('requestId', $poId)
+            ->orderBy('p.createdAt', 'DESC')
+            ->addOrderBy('p.id', 'DESC')
+            ->setMaxResults(1)
+            ->getQuery()
+            ->getOneOrNullResult();
+        if (!$request instanceof PurchaseRequest) {
+            throw new ApiException(404, 'Purchase order not found');
+        }
+        return $request;
+    }
+
+    private function purchaseRequestArray(PurchaseRequest $request): array
+    {
+        $items = $this->db->getRepository(PurchaseRequestItem::class)->findBy(
+            ['purchaseRequestId' => $request->id],
+            ['warehouseId' => 'ASC', 'productId' => 'ASC']
+        );
+        return [
+            'id' => $request->id,
+            'po_id' => $request->poId,
+            'supplier_id' => $request->supplierId,
+            'status' => $request->status,
+            'created_at' => $this->date($request->createdAt),
+            'updated_at' => $this->date($request->updatedAt),
+            'items' => array_map(
+                static fn(PurchaseRequestItem $item): array => [
+                    'purchase_request_id' => $item->purchaseRequestId,
+                    'warehouse_id' => $item->warehouseId,
+                    'product_id' => $item->productId,
+                    'quantity' => $item->quantity,
+                    'received_quantity' => $item->receivedQuantity,
+                ],
+                $items
+            ),
+        ];
+    }
+
+    private function goodsReceiptArray(string $id): array
+    {
+        $receipt = $this->db->find(GoodsReceipt::class, $id);
+        if (!$receipt instanceof GoodsReceipt) {
+            throw new ApiException(404, 'Goods receipt not found');
+        }
+        $items = $this->db->getRepository(GoodsReceiptItem::class)->findBy(
+            ['goodsReceiptId' => $id],
+            ['id' => 'ASC']
+        );
+        return [
+            'id' => $receipt->id,
+            'purchase_request_id' => $receipt->purchaseRequestId,
+            'created_at' => $this->date($receipt->createdAt),
+            'items' => array_map(
+                static fn(GoodsReceiptItem $item): array => [
+                    'id' => $item->id,
+                    'goods_receipt_id' => $item->goodsReceiptId,
+                    'warehouse_id' => $item->warehouseId,
+                    'product_id' => $item->productId,
+                    'quantity' => $item->quantity,
+                ],
+                $items
+            ),
+        ];
+    }
+
+    private function warehouseArray(WarehouseEntity $warehouse): array
+    {
+        return [
+            'id' => $warehouse->id,
+            'code' => $warehouse->code,
+            'name' => $warehouse->name,
+            'address' => $warehouse->address,
+            'is_active' => (int) $warehouse->isActive,
+            'created_at' => $this->date($warehouse->createdAt),
+            'updated_at' => $this->date($warehouse->updatedAt),
+        ];
+    }
+
+    private function stockArray(WarehouseStock $stock): array
+    {
+        return [
+            'warehouse_id' => $stock->warehouseId,
+            'product_id' => $stock->productId,
+            'quantity' => $stock->quantity,
+            'reserved' => $stock->reserved,
+            'min_stock' => $stock->minStock,
+            'updated_at' => $this->date($stock->updatedAt),
+            'available' => $stock->quantity - $stock->reserved,
+        ];
     }
 
     private function inputItems(array $input): array
     {
-        if (!isset($input['items']) || !\is_array($input['items']) || $input['items'] === []) {
+        if (!isset($input['items']) || !is_array($input['items']) || $input['items'] === []) {
             throw new ApiException(422, 'items must be a non-empty array');
         }
         $items = [];
         $keys = [];
         foreach ($input['items'] as $item) {
-            if (!\is_array($item) || \array_is_list($item)) {
+            if (!is_array($item) || array_is_list($item)) {
                 throw new ApiException(422, 'Each item must be an object');
             }
             $productId = $this->requiredString($item, 'product_id');
@@ -826,270 +723,10 @@ final class WarehouseService
         return $items;
     }
 
-    private function assertActiveWarehouse(string $id): void
-    {
-        $statement = $this->db->prepare('SELECT is_active FROM warehouses WHERE id = ?');
-        $statement->execute([$id]);
-        $active = $statement->fetchColumn();
-        if ($active === false) {
-            throw new ApiException(404, 'Warehouse not found');
-        }
-        if (!(bool) $active) {
-            throw new ApiException(409, 'Warehouse is inactive');
-        }
-    }
-
-    private function assertActiveWarehouses(array $ids): void
-    {
-        $ids = array_values(array_unique($ids));
-        if ($ids === []) {
-            return;
-        }
-
-        $placeholders = \implode(',', \array_fill(0, \count($ids), '?'));
-        $statement = $this->db->prepare(
-            "SELECT id, is_active FROM warehouses WHERE id IN ({$placeholders})"
-        );
-        $statement->execute($ids);
-        $warehousesById = [];
-        foreach ($statement->fetchAll() as $warehouse) {
-            $warehousesById[$warehouse['id']] = (bool) $warehouse['is_active'];
-        }
-        foreach ($ids as $id) {
-            if (!\array_key_exists($id, $warehousesById)) {
-                throw new ApiException(404, 'Warehouse not found');
-            }
-            if (!$warehousesById[$id]) {
-                throw new ApiException(409, 'Warehouse is inactive');
-            }
-        }
-    }
-
-    private function insertStockRows(array $stockRows): void
-    {
-        $uniqueRows = $this->uniqueStockRows($stockRows);
-        if ($uniqueRows === []) {
-            return;
-        }
-
-        $placeholders = [];
-        $parameters = [];
-        foreach ($uniqueRows as $row) {
-            $placeholders[] = '(?, ?, 0, 0, 0)';
-            $parameters[] = $row['warehouse_id'];
-            $parameters[] = $row['product_id'];
-        }
-        $statement = $this->db->prepare(
-            'INSERT INTO warehouse_stocks (warehouse_id, product_id, quantity, reserved, min_stock)
-             VALUES ' . implode(', ', $placeholders) . '
-             ON CONFLICT (warehouse_id, product_id) DO NOTHING'
-        );
-        $statement->execute($parameters);
-    }
-
-    private function uniqueStockRows(array $stockRows): array
-    {
-        $uniqueRows = [];
-        foreach ($stockRows as $row) {
-            $uniqueRows[$this->stockKey($row['warehouse_id'], $row['product_id'])] = $row;
-        }
-        return array_values($uniqueRows);
-    }
-
-    private function stockKey(string $warehouseId, string $productId): string
-    {
-        return $warehouseId . "\0" . $productId;
-    }
-
-    private function updateReservedStocks(array $updates): void
-    {
-        if ($updates === []) {
-            return;
-        }
-
-        $cases = [];
-        $conditions = [];
-        $parameters = [];
-        foreach ($updates as $update) {
-            $cases[] = 'WHEN warehouse_id = ? AND product_id = ? THEN ?';
-            $parameters[] = $update['warehouse_id'];
-            $parameters[] = $update['product_id'];
-            $parameters[] = $update['reserved'];
-            $conditions[] = '(warehouse_id = ? AND product_id = ?)';
-        }
-        foreach ($updates as $update) {
-            $parameters[] = $update['warehouse_id'];
-            $parameters[] = $update['product_id'];
-        }
-        $statement = $this->db->prepare(
-            'UPDATE warehouse_stocks
-             SET reserved = CASE ' . implode(' ', $cases) . ' ELSE reserved END
-             WHERE ' . implode(' OR ', $conditions)
-        );
-        $statement->execute($parameters);
-    }
-
-    private function insertMovements(array $movements): void
-    {
-        if ($movements === []) {
-            return;
-        }
-
-        $placeholders = [];
-        $parameters = [];
-        foreach ($movements as $movement) {
-            $placeholders[] = '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
-            $parameters[] = $this->uuid();
-            $parameters[] = $movement['warehouse_id'];
-            $parameters[] = $movement['product_id'];
-            $parameters[] = $movement['movement_type'];
-            $parameters[] = $movement['quantity'];
-            $parameters[] = $movement['reference_type'];
-            $parameters[] = $movement['reference_id'];
-            $parameters[] = $movement['quantity_before'];
-            $parameters[] = $movement['quantity_after'];
-            $parameters[] = $movement['reserved_before'];
-            $parameters[] = $movement['reserved_after'];
-        }
-        $statement = $this->db->prepare(
-            'INSERT INTO stock_movements
-             (id, warehouse_id, product_id, movement_type, quantity, reference_type, reference_id,
-              quantity_before, quantity_after, reserved_before, reserved_after)
-             VALUES ' . implode(', ', $placeholders)
-        );
-        $statement->execute($parameters);
-    }
-
-    private function insertOutboxEvents(array $events): void
-    {
-        if ($events === []) {
-            return;
-        }
-
-        $placeholders = [];
-        $parameters = [];
-        foreach ($events as $event) {
-            $placeholders[] = '(?, ?, ?)';
-            $parameters[] = $this->uuid();
-            $parameters[] = $event['event_type'];
-            $parameters[] = json_encode(
-                $event['payload'],
-                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
-            );
-        }
-        $statement = $this->db->prepare(
-            'INSERT INTO outbox_events (id, event_type, payload) VALUES ' . implode(', ', $placeholders)
-        );
-        $statement->execute($parameters);
-    }
-
-    private function stockRow(string $warehouseId, string $productId): array
-    {
-        $statement = $this->db->prepare(
-            'SELECT warehouse_id, product_id, quantity, reserved, min_stock, updated_at,
-                    quantity - reserved AS available
-             FROM warehouse_stocks
-             WHERE warehouse_id = ? AND product_id = ?'
-        );
-        $statement->execute([$warehouseId, $productId]);
-        return $statement->fetch();
-    }
-
-    private function movement(
-        string $warehouseId,
-        string $productId,
-        string $type,
-        int $quantity,
-        string $referenceType,
-        string $referenceId,
-        int $quantityBefore,
-        int $quantityAfter,
-        int $reservedBefore,
-        int $reservedAfter
-    ): void {
-        $statement = $this->db->prepare(
-            'INSERT INTO stock_movements
-             (id, warehouse_id, product_id, movement_type, quantity, reference_type, reference_id,
-              quantity_before, quantity_after, reserved_before, reserved_after)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        );
-        $statement->execute([
-            $this->uuid(), $warehouseId, $productId, $type, $quantity, $referenceType,
-            $referenceId, $quantityBefore, $quantityAfter, $reservedBefore, $reservedAfter,
-        ]);
-    }
-
-    private function addOutbox(string $eventType, array $payload): void
-    {
-        $statement = $this->db->prepare(
-            'INSERT INTO outbox_events (id, event_type, payload) VALUES (?, ?, ?)'
-        );
-        $statement->execute([
-            $this->uuid(), $eventType,
-            json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
-        ]);
-    }
-
-    private function restockOrder(string $id): array
-    {
-        $statement = $this->db->prepare(
-            'SELECT id, warehouse_id, retail_id, status, rejection_reason, created_at, updated_at
-             FROM warehouse_restock_orders WHERE id = ?'
-        );
-        $statement->execute([$id]);
-        $order = $statement->fetch() ?: throw new ApiException(404, 'Restock order not found');
-        $order['items'] = $this->restockItems($id);
-        return $order;
-    }
-
-    private function restockItems(string $id): array
-    {
-        $statement = $this->db->prepare(
-            'SELECT restock_order_id, product_id, quantity
-             FROM warehouse_restock_order_items WHERE restock_order_id = ? ORDER BY product_id'
-        );
-        $statement->execute([$id]);
-        return $statement->fetchAll();
-    }
-
-    private function purchaseRequest(string $id): array
-    {
-        $statement = $this->db->prepare(
-            'SELECT id, po_id, supplier_id, status, created_at, updated_at
-             FROM purchase_requests WHERE id = ?'
-        );
-        $statement->execute([$id]);
-        $request = $statement->fetch() ?: throw new ApiException(404, 'Purchase request not found');
-        $items = $this->db->prepare(
-            'SELECT purchase_request_id, warehouse_id, product_id, quantity, received_quantity
-             FROM purchase_request_items
-             WHERE purchase_request_id = ? ORDER BY warehouse_id, product_id'
-        );
-        $items->execute([$id]);
-        $request['items'] = $items->fetchAll();
-        return $request;
-    }
-
-    private function goodsReceipt(string $id): array
-    {
-        $statement = $this->db->prepare(
-            'SELECT id, purchase_request_id, created_at FROM goods_receipts WHERE id = ?'
-        );
-        $statement->execute([$id]);
-        $receipt = $statement->fetch() ?: throw new ApiException(404, 'Goods receipt not found');
-        $items = $this->db->prepare(
-            'SELECT id, goods_receipt_id, warehouse_id, product_id, quantity
-             FROM goods_receipt_items WHERE goods_receipt_id = ?'
-        );
-        $items->execute([$id]);
-        $receipt['items'] = $items->fetchAll();
-        return $receipt;
-    }
-
     private function requiredString(array $input, string $key): string
     {
         $value = $input[$key] ?? null;
-        if (!\is_string($value) || trim($value) === '') {
+        if (!is_string($value) || trim($value) === '') {
             throw new ApiException(422, "{$key} is required and must be a non-empty string");
         }
         return trim($value);
@@ -1097,10 +734,10 @@ final class WarehouseService
 
     private function optionalString(array $input, string $key): ?string
     {
-        if (!\array_key_exists($key, $input) || $input[$key] === null) {
+        if (!array_key_exists($key, $input) || $input[$key] === null) {
             return null;
         }
-        if (!\is_string($input[$key])) {
+        if (!is_string($input[$key])) {
             throw new ApiException(422, "{$key} must be a string or null");
         }
         return trim($input[$key]);
@@ -1109,7 +746,7 @@ final class WarehouseService
     private function integer(array $input, string $key): int
     {
         $value = $input[$key] ?? null;
-        if (!\is_int($value)) {
+        if (!is_int($value)) {
             throw new ApiException(422, "{$key} must be an integer");
         }
         return $value;
@@ -1117,36 +754,47 @@ final class WarehouseService
 
     private function transaction(callable $callback): mixed
     {
-        $this->db->beginTransaction();
+        $connection = $this->db->getConnection();
+        $connection->beginTransaction();
         try {
             $result = $callback();
-            $this->db->commit();
+            $this->db->flush();
+            $connection->commit();
             return $result;
         } catch (Throwable $exception) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
             }
+            $this->db->clear();
             throw $exception;
         }
+    }
+
+    private function date(DateTimeImmutable $date): string
+    {
+        return $date->format('Y-m-d H:i:s');
+    }
+
+    private function dateValue(mixed $value): ?string
+    {
+        if ($value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d H:i:s');
+        }
+        return is_string($value) ? $value : null;
+    }
+
+    private function stockKey(string $warehouseId, string $productId): string
+    {
+        return $warehouseId . "\0" . $productId;
     }
 
     private function uuid(): string
     {
         $bytes = random_bytes(16);
-        $bytes[6] = \chr(\ord($bytes[6]) & 0x0f | 0x40);
-        $bytes[8] = \chr(\ord($bytes[8]) & 0x3f | 0x80);
+        $bytes[6] = chr(ord($bytes[6]) & 0x0f | 0x40);
+        $bytes[8] = chr(ord($bytes[8]) & 0x3f | 0x80);
         $hex = bin2hex($bytes);
         return substr($hex, 0, 8) . '-' . substr($hex, 8, 4) . '-' . substr($hex, 12, 4) . '-'
             . substr($hex, 16, 4) . '-' . substr($hex, 20);
-    }
-
-    private function isDuplicateKey(PDOException $exception): bool
-    {
-        return str_contains($exception->getMessage(), 'UNIQUE constraint failed');
-    }
-
-    private function isForeignKeyConstraintViolation(PDOException $exception): bool
-    {
-        return str_contains($exception->getMessage(), 'FOREIGN KEY constraint failed');
     }
 }
