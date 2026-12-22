@@ -163,7 +163,7 @@ Untuk memeriksa sintaks saja: `plantuml -checkonly <file>.puml`. File `.svg` dan
 
 |Kelompok         |P1|P2|P3|P4|P5|P6|P7|P8|P9|P10|
 |-----------------|--|--|--|--|--|--|--|--|--|---|   
-|Naga Hitam       |10|  |10|10|10|10|  |  |  |   |
-|Mawar Beracun    |10|  |10|10|0 |10|  |  |  |   |
-|Penampungan Ummat|0 |  |10|10|0 |0 |  |  |  |   |
-|Gas Pol          |10|  |10|10|10|10|  |  |  |   |
+|Naga Hitam       |10|  |10|10|10|10|10|  |  |   |
+|Mawar Beracun    |10|  |10|10|0 |10|10|  |  |   |
+|Penampungan Ummat|0 |  |10|10|0 |0 |10|  |  |   |
+|Gas Pol          |10|  |10|10|10|10|10|  |  |   |
